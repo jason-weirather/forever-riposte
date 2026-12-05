@@ -1,0 +1,2 @@
+# Developer tests only. Never packaged with the addon.
+lupa==2.8

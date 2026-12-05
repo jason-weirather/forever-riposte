@@ -1,0 +1,564 @@
+-- SPDX-License-Identifier: Apache-2.0
+-- Read-only progression collectors. Every game API result crosses Util's
+-- secret-value boundary before it is inspected, sorted, or rendered.
+local _, ns = ...
+local U, R = ns.Util, ns.Report
+
+local function text(value, reason)
+    return U.text(value, reason)
+end
+
+local function yesno(value)
+    if value == true then return "Yes" end
+    if value == false then return "No" end
+    return text(nil)
+end
+
+-- Sanitization can leave holes in arrays. ipairs/# must not silently discard
+-- readable entries after a restricted or unavailable element.
+local function array(value)
+    local keys, result = {}, {}
+    if type(value) ~= "table" then return result end
+    for key in pairs(value) do
+        if type(key) == "number" and key >= 1 and key == math.floor(key) then
+            keys[#keys + 1] = key
+        end
+    end
+    table.sort(keys)
+    for _, key in ipairs(keys) do result[#result + 1] = value[key] end
+    return result
+end
+
+local function issue(issues, label, reason)
+    if reason then issues[label .. ": " .. text(nil, reason)] = true end
+end
+
+local function call(issues, label, fn, ...)
+    local values, reason = U.call(fn, ...)
+    issue(issues, label, reason)
+    return values, reason
+end
+
+local function one(issues, label, fn, ...)
+    local value, reason = U.one(fn, ...)
+    issue(issues, label, reason)
+    return value, reason
+end
+
+local function finish(section, issues)
+    local messages = {}
+    for message in pairs(issues) do messages[#messages + 1] = message end
+    table.sort(messages)
+    if #messages > 0 then
+        R.note(section, table.concat(messages, "; "), "partial")
+    end
+end
+
+local function count(section, value, maximum, label)
+    value = U.number(value)
+    if not value or value < 0 or value ~= math.floor(value) then
+        R.note(section, label .. " count is unavailable.", "partial")
+        return 0
+    end
+    if value > maximum then
+        R.note(section, label .. " exceeded the scan limit of " .. maximum ..
+            "; this section is incomplete.", "partial")
+        return maximum
+    end
+    return value
+end
+
+local function empty(section, issues, message)
+    if next(issues) or section.status == "partial" then
+        R.note(section, "No readable records were returned.", "partial")
+    else
+        R.note(section, message, "empty")
+    end
+end
+
+local function spellName(issues, spellID)
+    if not spellID then return nil end
+    if C_Spell and type(C_Spell.GetSpellName) == "function" then
+        return one(issues, "Spell names", C_Spell.GetSpellName, spellID)
+    elseif C_Spell and type(C_Spell.GetSpellInfo) == "function" then
+        local info = one(issues, "Spell names", C_Spell.GetSpellInfo, spellID)
+        return type(info) == "table" and info.name or nil
+    elseif type(GetSpellInfo) == "function" then
+        return one(issues, "Spell names", GetSpellInfo, spellID)
+    end
+end
+
+ns.RegisterCollector("quests", "Active quests", function(section)
+    section.count = 0
+    local api, issues = C_QuestLog, {}
+    if not api or type(api.GetNumQuestLogEntries) ~= "function" or
+        type(api.GetInfo) ~= "function" then
+        R.note(section, "The current quest-log API is not available.", "unsupported")
+        return
+    end
+
+    local sizes = call(issues, "Quest-log counts", api.GetNumQuestLogEntries)
+    local total = count(section, sizes and sizes[1], 2000, "Quest-log entry")
+    local reported = sizes and U.number(sizes[2])
+    if reported then R.field(section, "Accepted quests reported by client", reported) end
+    local quests, seen, collapsed = {}, {}, 0
+    for index = 1, total do
+        local info = one(issues, "Quest-log entries", api.GetInfo, index)
+        if type(info) == "table" then
+            if info.isHeader then
+                if info.isCollapsed then collapsed = collapsed + 1 end
+            else
+                local id = U.number(info.questID)
+                if id and id > 0 and not seen[id] then
+                    seen[id] = true
+                    quests[#quests + 1] = info
+                elseif not id then
+                    issues["One or more quest IDs were unavailable."] = true
+                end
+            end
+        else
+            issues["One or more quest-log entries were unavailable."] = true
+        end
+    end
+    table.sort(quests, function(a, b) return a.questID < b.questID end)
+    section.count = #quests
+    R.field(section, "Readable quest records", #quests)
+    if reported and #quests < reported then
+        R.note(section, "Fewer quests were readable than the client reported. " ..
+            "No quest selection or collapsed header was changed.", "partial")
+    end
+    if collapsed > 0 then
+        R.field(section, "Collapsed quest headers", collapsed)
+    end
+
+    for _, info in ipairs(quests) do
+        local id = info.questID
+        R.heading(section, text(info.title) .. " (quest " .. id .. ")")
+        R.field(section, "Level", info.difficultyLevel or info.level)
+        if U.number(info.suggestedGroup) and info.suggestedGroup > 0 then
+            R.field(section, "Suggested group size", info.suggestedGroup)
+        end
+        local complete, completeReason = one(issues, "Quest completion", api.IsComplete, id)
+        local failed, failedReason = one(issues, "Quest failure state", api.IsFailed, id)
+        R.field(section, "Objectives complete / ready to turn in", complete, completeReason)
+        R.field(section, "Failed", failed, failedReason)
+
+        if type(api.GetQuestWatchType) == "function" then
+            local watched, reason = one(issues, "Quest tracking", api.GetQuestWatchType, id)
+            -- A successful nil is the documented absence of a quest watch.
+            if reason and watched == nil then
+                R.field(section, "Tracked", nil, reason)
+            else
+                R.field(section, "Tracked", watched ~= nil)
+            end
+        else
+            R.field(section, "Tracked", nil, "unsupported")
+        end
+        if type(api.GetQuestTagInfo) == "function" then
+            local tag = one(issues, "Quest tags", api.GetQuestTagInfo, id)
+            if type(tag) == "table" then
+                R.field(section, "Type", tag.tagName)
+                if tag.isElite ~= nil then R.field(section, "Elite", tag.isElite) end
+            end
+        end
+        if info.isHidden ~= nil then R.field(section, "Hidden quest", info.isHidden) end
+
+        local objectives, reason = one(issues, "Quest objectives", api.GetQuestObjectives, id)
+        if type(objectives) == "table" then
+            local rows = {}
+            for _, objective in ipairs(array(objectives)) do
+                if type(objective) == "table" then
+                    rows[#rows + 1] = {
+                        text(objective.text), text(objective.type),
+                        text(objective.numFulfilled), text(objective.numRequired),
+                        yesno(objective.finished),
+                    }
+                end
+            end
+            if #rows > 0 then
+                R.table(section, {"Objective", "Type", "Done", "Required", "Complete"}, rows)
+            else
+                R.text(section, "No objective rows were reported for this quest.")
+            end
+        else
+            R.field(section, "Objectives", nil, reason or "unavailable")
+        end
+        if type(api.GetRequiredMoney) == "function" then
+            local money = one(issues, "Quest required money", api.GetRequiredMoney, id)
+            if U.number(money) and money > 0 then
+                R.field(section, "Required money (copper)", money)
+            end
+        end
+    end
+    R.note(section, "This lists accepted quests, including their tracked status. " ..
+        "Completed objectives are distinct from a quest being turned in. " ..
+        "Full narrative and reward-item details are not collected in this version.")
+    if #quests == 0 then empty(section, issues, "No active quests were reported.") end
+    finish(section, issues)
+end)
+
+ns.RegisterCollector("completed_quests", "Completed quest flags", function(section)
+    section.count = 0
+    local issues = {}
+    if not C_QuestLog or type(C_QuestLog.GetAllCompletedQuestIDs) ~= "function" then
+        R.note(section, "Completed quest IDs are not exposed by this client.", "unsupported")
+        return
+    end
+    local ids, reason = one(issues, "Completed quest flags", C_QuestLog.GetAllCompletedQuestIDs)
+    if type(ids) ~= "table" then
+        R.field(section, "Completed quest IDs", nil, reason or "unavailable")
+        finish(section, issues)
+        return
+    end
+    local sorted, seen = {}, {}
+    for _, id in ipairs(array(ids)) do
+        id = U.number(id)
+        if id and id > 0 and id == math.floor(id) and not seen[id] then
+            seen[id] = true
+            sorted[#sorted + 1] = id
+        elseif not id or id <= 0 or id ~= math.floor(id) then
+            issues["One or more completed quest IDs were invalid or unavailable."] = true
+        end
+    end
+    table.sort(sorted)
+    section.count = #sorted
+    R.field(section, "Reported completed IDs", #sorted)
+    R.note(section, "These are the client's current completion flags, not a chronological " ..
+        "quest journal. They do not provide completion dates, repeat counts, or proof that " ..
+        "an absent ID has never been completed. Names are not bulk-requested.")
+    for start = 1, #sorted, 50 do
+        local line = {}
+        for index = start, math.min(start + 49, #sorted) do
+            line[#line + 1] = tostring(sorted[index])
+        end
+        R.text(section, table.concat(line, ", "))
+    end
+    if #sorted == 0 then empty(section, issues, "No completed quest flags were reported.") end
+    finish(section, issues)
+end)
+
+local function legacyTalents(section, issues)
+    if type(GetNumTalentTabs) ~= "function" or type(GetNumTalents) ~= "function" or
+        type(GetTalentInfo) ~= "function" then return false end
+    R.field(section, "Source", "Legacy active talent API")
+    local tabs = count(section, one(issues, "Talent tree count", GetNumTalentTabs), 20, "Talent tree")
+    local rows = {}
+    for tab = 1, tabs do
+        local tabName
+        if type(GetTalentTabInfo) == "function" then
+            tabName = one(issues, "Talent tree names", GetTalentTabInfo, tab, false, false)
+        end
+        local n = count(section, one(issues, "Talent count", GetNumTalents, tab), 500, "Talent")
+        for index = 1, n do
+            local info = call(issues, "Talent entries", GetTalentInfo, tab, index, false, false)
+            local rank = info and U.number(info[5])
+            if rank and rank > 0 then
+                rows[#rows + 1] = {text(tabName or tab), text(info[1]), text(rank), text(info[6])}
+            elseif not rank then
+                issues["One or more legacy talent ranks were unavailable."] = true
+            end
+        end
+    end
+    section.count = #rows
+    if #rows > 0 then R.table(section, {"Tree", "Talent", "Rank", "Maximum"}, rows)
+    else empty(section, issues, "No purchased talents were reported.") end
+    return true
+end
+
+ns.RegisterCollector("talents", "Talents", function(section)
+    section.count = 0
+    local issues, class, traits = {}, C_ClassTalents, C_Traits
+    if not class or not traits or type(class.GetActiveConfigID) ~= "function" or
+        type(traits.GetConfigInfo) ~= "function" or type(traits.GetTreeNodes) ~= "function" or
+        type(traits.GetNodeInfo) ~= "function" then
+        if not legacyTalents(section, issues) then
+            R.note(section, "No supported talent configuration API is available.", "unsupported")
+        end
+        finish(section, issues)
+        return
+    end
+    local configID, configReason = one(issues, "Active talent configuration", class.GetActiveConfigID)
+    configID = U.number(configID)
+    if not configID then
+        R.field(section, "Active configuration", nil, configReason or "unavailable")
+        R.note(section, "The client did not supply an active talent configuration. " ..
+            "This can occur before talents are available or while data is loading.", "partial")
+        finish(section, issues)
+        return
+    end
+    R.field(section, "Active configuration ID", configID)
+    local config = one(issues, "Talent configuration", traits.GetConfigInfo, configID)
+    if type(config) ~= "table" then
+        R.note(section, "The active configuration's details are unavailable.", "partial")
+        finish(section, issues)
+        return
+    end
+    R.field(section, "Configuration name", config.name)
+    if type(class.HasUnspentTalentPoints) == "function" then
+        local unspent = call(issues, "Unspent talent points", class.HasUnspentTalentPoints)
+        if unspent then
+            R.field(section, "Has unspent class or specialization points", unspent[1])
+            R.field(section, "Unspent class points", unspent[2])
+            R.field(section, "Unspent specialization points", unspent[3])
+        end
+    end
+    if type(traits.GetStagedChanges) == "function" then
+        local pending = call(issues, "Pending talent changes", traits.GetStagedChanges, configID)
+        if pending and (#array(pending[1]) + #array(pending[2]) + #array(pending[3])) > 0 then
+            R.note(section, "The active configuration has pending edits. Active and current " ..
+                "ranks are shown separately; pending edits have not been committed by this addon.", "partial")
+        end
+    end
+
+    local rows, descriptions, seen = {}, {}, {}
+    local trees = array(config.treeIDs)
+    if #trees == 0 then issues["No readable talent tree IDs were supplied."] = true end
+    for _, treeID in ipairs(trees) do
+        treeID = U.number(treeID)
+        if treeID then
+            local nodeIDs = one(issues, "Talent tree nodes", traits.GetTreeNodes, treeID)
+            if type(nodeIDs) ~= "table" then
+                issues["One or more talent trees could not be enumerated."] = true
+            end
+            for _, nodeID in ipairs(array(nodeIDs)) do
+                nodeID = U.number(nodeID)
+                if nodeID and not seen[nodeID] then
+                    seen[nodeID] = true
+                    local node = one(issues, "Talent node details", traits.GetNodeInfo, configID, nodeID)
+                    if type(node) == "table" then
+                        local active = type(node.activeEntry) == "table" and node.activeEntry or {}
+                        local activeRank = U.number(node.activeRank) or U.number(active.rank)
+                        local currentRank = U.number(node.currentRank)
+                        if not activeRank and not currentRank then
+                            issues["One or more talent node ranks were unavailable."] = true
+                        end
+                        if (activeRank and activeRank > 0) or (currentRank and currentRank > 0) then
+                            local entryID = U.number(active.entryID)
+                            local entry, definition
+                            if entryID then
+                                entry = one(issues, "Talent entries", traits.GetEntryInfo, configID, entryID)
+                            end
+                            local definitionID = type(entry) == "table" and U.number(entry.definitionID)
+                            if definitionID then
+                                definition = one(issues, "Talent definitions", traits.GetDefinitionInfo, definitionID)
+                            end
+                            local spellID = type(definition) == "table" and U.number(definition.spellID)
+                            local name = type(definition) == "table" and definition.overrideName
+                            if not name or name == "" then name = spellName(issues, spellID) end
+                            name = name or ("Node " .. nodeID)
+                            rows[#rows + 1] = {text(treeID), text(nodeID), text(entryID), text(name),
+                                text(spellID), text(activeRank), text(currentRank), text(node.maxRanks)}
+                            local description = type(definition) == "table" and definition.overrideDescription
+                            if entryID and type(traits.GetTraitDescription) == "function" then
+                                description = one(issues, "Talent descriptions", traits.GetTraitDescription,
+                                    entryID, activeRank or currentRank or 0) or description
+                            end
+                            if type(description) == "string" and description ~= "" then
+                                descriptions[#descriptions + 1] = {name, description}
+                            end
+                        end
+                    else issues["One or more talent nodes were unavailable."] = true end
+                end
+            end
+        end
+    end
+    section.count = #rows
+    if #rows > 0 then
+        R.table(section, {"Tree ID", "Node ID", "Entry ID", "Talent", "Spell ID", "Active rank",
+            "Current rank", "Maximum"}, rows)
+        for _, detail in ipairs(descriptions) do
+            R.heading(section, detail[1])
+            R.text(section, detail[2])
+        end
+    else empty(section, issues, "No selected talents were reported in the active configuration.") end
+    R.note(section, "Only the active configuration is read. Other loadouts are not activated or changed.")
+    finish(section, issues)
+end)
+
+ns.RegisterCollector("spellbook", "Spellbook", function(section)
+    section.count = 0
+    local api, issues = C_SpellBook, {}
+    local banks = Enum and Enum.SpellBookSpellBank
+    if not api or not banks or type(api.GetNumSpellBookSkillLines) ~= "function" or
+        type(api.GetSpellBookSkillLineInfo) ~= "function" or
+        type(api.GetSpellBookItemInfo) ~= "function" then
+        R.note(section, "The current spellbook API is not available.", "unsupported")
+        return
+    end
+    local playerBank = U.number(banks.Player)
+    if not playerBank then
+        R.note(section, "The player spellbook bank identifier is unavailable.", "unsupported")
+        return
+    end
+    local rows, descriptions, seen = {}, {}, {}
+    local function append(slot, bank, category)
+        local key = bank .. ":" .. slot
+        if seen[key] then return end
+        seen[key] = true
+        local info = one(issues, "Spellbook entries", api.GetSpellBookItemInfo, slot, bank)
+        if type(info) ~= "table" then
+            issues["One or more spellbook entries were unavailable."] = true
+            return
+        end
+        local spellID = U.number(info.spellID)
+        local known
+        if spellID and type(api.IsSpellKnown) == "function" then
+            known = one(issues, "Known spell status", api.IsSpellKnown, spellID, bank)
+            if known == nil then issues["Some known-spell flags were unavailable."] = true end
+        elseif spellID then issues["The known-spell status API is unavailable."] = true end
+        rows[#rows + 1] = {text(category), text(slot), text(info.name), text(info.subName),
+            text(spellID or info.actionID), spellID and yesno(known) or "Not a spell",
+            yesno(info.isPassive), yesno(info.isOffSpec)}
+        if type(api.GetSpellBookItemDescription) == "function" then
+            local description = one(issues, "Spell descriptions", api.GetSpellBookItemDescription, slot, bank)
+            if type(description) == "string" and description ~= "" then
+                descriptions[#descriptions + 1] = {text(info.name) .. " (" .. text(spellID or info.actionID) .. ")", description}
+            end
+        end
+    end
+    local lines = count(section, one(issues, "Spellbook categories", api.GetNumSpellBookSkillLines), 100, "Spellbook category")
+    for index = 1, lines do
+        local line = one(issues, "Spellbook category details", api.GetSpellBookSkillLineInfo, index)
+        if type(line) == "table" then
+            local offset = U.number(line.itemIndexOffset)
+            local n = count(section, line.numSpellBookItems, 2000, "Spellbook item")
+            if offset and offset >= 0 and offset == math.floor(offset) then
+                for slot = offset + 1, offset + n do append(slot, playerBank, line.name) end
+            else issues["A spellbook category offset was unavailable."] = true end
+        else issues["One or more spellbook categories were unavailable."] = true end
+    end
+    if type(api.HasPetSpells) == "function" and U.number(banks.Pet) then
+        local pet = call(issues, "Pet spellbook", api.HasPetSpells)
+        if pet and U.number(pet[1]) then
+            local n = count(section, pet[1], 500, "Pet spell")
+            for slot = 1, n do append(slot, banks.Pet, "Pet") end
+        end
+    end
+    section.count = #rows
+    if #rows > 0 then
+        R.table(section, {"Category", "Slot", "Spell / action", "Rank / subtext", "Spell / action ID",
+            "Known", "Passive", "Off-spec"}, rows)
+        for _, detail in ipairs(descriptions) do
+            R.heading(section, detail[1])
+            R.text(section, detail[2])
+        end
+    else empty(section, issues, "No spellbook entries were reported.") end
+    R.note(section, "Spellbook membership and knowing a spell are reported separately. " ..
+        "Flyout containers are retained as actions; their contents and temporary abilities " ..
+        "outside the spellbook are not exhaustively enumerated.")
+    finish(section, issues)
+end)
+
+ns.RegisterCollector("skills", "Professions and skills", function(section)
+    section.count = 0
+    local api, issues = C_SkillInfo, {}
+    if not api or type(api.GetNumSkillLines) ~= "function" or type(api.GetSkillLineInfo) ~= "function" then
+        R.note(section, "The current skill-line API is not available.", "unsupported")
+        return
+    end
+    local n = count(section, one(issues, "Skill-line count", api.GetNumSkillLines), 2000, "Skill-line")
+    local rows, category, collapsed = {}, "", 0
+    for index = 1, n do
+        local info = one(issues, "Skill-line details", api.GetSkillLineInfo, index)
+        if type(info) == "table" then
+            if info.isHeader then
+                category = info.name or ""
+                if info.isCollapsed then collapsed = collapsed + 1 end
+            else
+                rows[#rows + 1] = {text(category), text(info.name), text(info.skillID),
+                    text(info.rank), text(info.maxRank), text(info.tempPoints), text(info.modifier)}
+            end
+        else issues["One or more skill-line records were unavailable."] = true end
+    end
+    section.count = #rows
+    if #rows > 0 then
+        R.table(section, {"Category", "Skill", "ID", "Rank", "Maximum", "Temporary points", "Modifier"}, rows)
+    else empty(section, issues, "No skill lines were reported.") end
+    if collapsed > 0 then
+        R.note(section, "Some skill headers are collapsed. Only returned rows are included; " ..
+            "the addon does not expand or modify the skill UI.", "partial")
+    end
+    R.note(section, "Profession ranks are included through the skill list. " ..
+        "Recipe catalogs, reagents and craftability are not collected in this version.")
+    finish(section, issues)
+end)
+
+ns.RegisterCollector("reputation", "Reputation", function(section)
+    section.count = 0
+    local api, issues = C_Reputation, {}
+    if not api or type(api.GetNumFactions) ~= "function" or type(api.GetFactionDataByIndex) ~= "function" then
+        R.note(section, "The current reputation API is not available.", "unsupported")
+        return
+    end
+    local n = count(section, one(issues, "Faction count", api.GetNumFactions), 3000, "Faction")
+    local rows, collapsed = {}, 0
+    local reactions = {"Hated", "Hostile", "Unfriendly", "Neutral", "Friendly", "Honored", "Revered", "Exalted"}
+    for index = 1, n do
+        local info = one(issues, "Faction details", api.GetFactionDataByIndex, index)
+        if type(info) == "table" then
+            if info.isHeader and info.isCollapsed then collapsed = collapsed + 1 end
+            if not info.isHeader or info.isHeaderWithRep then
+                local reaction = U.number(info.reaction)
+                rows[#rows + 1] = {text(info.name), text(info.factionID),
+                    text(reaction and reactions[reaction] or info.reaction), text(info.currentStanding),
+                    text(info.currentReactionThreshold), text(info.nextReactionThreshold),
+                    yesno(info.isWatched), yesno(info.atWarWith)}
+            end
+        else issues["One or more faction records were unavailable."] = true end
+    end
+    section.count = #rows
+    if #rows > 0 then
+        R.table(section, {"Faction", "ID", "Standing", "Reputation", "Standing floor", "Next threshold",
+            "Watched", "At war"}, rows)
+    else empty(section, issues, "No reputation rows were reported.") end
+    if collapsed > 0 then
+        R.note(section, "Some faction headers are collapsed. Hidden descendants may be absent; " ..
+            "no reputation UI state was changed.", "partial")
+    end
+    finish(section, issues)
+end)
+
+ns.RegisterCollector("lockouts", "Dungeon and raid lockouts", function(section)
+    section.count = 0
+    local issues = {}
+    if type(GetNumSavedInstances) ~= "function" or type(GetSavedInstanceInfo) ~= "function" then
+        R.note(section, "Saved instance information is not available.", "unsupported")
+        return
+    end
+    local n = count(section, one(issues, "Saved instance count", GetNumSavedInstances), 500, "Saved instance")
+    local rows, encounters = {}, {}
+    for index = 1, n do
+        local info = call(issues, "Saved instance details", GetSavedInstanceInfo, index)
+        if info and info[1] ~= nil then
+            rows[#rows + 1] = {text(info[1]), text(info[10] or info[4]), yesno(info[8]),
+                text(info[3]), yesno(info[5]), yesno(info[6]), text(info[12]), text(info[11])}
+            if type(GetSavedInstanceEncounterInfo) == "function" and U.number(info[11]) then
+                local total = count(section, info[11], 200, "Instance encounter")
+                for encounter = 1, total do
+                    local boss = call(issues, "Saved encounter details", GetSavedInstanceEncounterInfo, index, encounter)
+                    if boss and boss[1] ~= nil then
+                        -- Return 2 is artwork, not an encounter identifier.
+                        encounters[#encounters + 1] = {text(info[1]), text(boss[1]), yesno(boss[3])}
+                    else
+                        issues["One or more saved encounter records were unavailable."] = true
+                    end
+                end
+            end
+        else
+            issues["One or more saved instance records were unavailable."] = true
+        end
+    end
+    section.count = #rows
+    if #rows > 0 then
+        R.table(section, {"Instance", "Difficulty", "Raid", "Reset in seconds", "Locked", "Extended",
+            "Encounters complete", "Encounters total"}, rows)
+        if #encounters > 0 then
+            R.heading(section, "Reported encounter states")
+            R.table(section, {"Instance", "Encounter", "Killed"}, encounters)
+        end
+    else empty(section, issues, "No saved lockouts were reported by the current client cache.") end
+    R.note(section, "This is reported lockout state, not lifetime dungeon completion history. " ..
+        "Ordinary dungeon runs may have no persistent lockout. Instance information loads " ..
+        "asynchronously; refresh after the client receives its instance update if this looks incomplete.")
+    finish(section, issues)
+end)
