@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 local _, ns = ...
-ns.VERSION = "0.1.0"
-ns.FORMAT_VERSION = 1
+ns.VERSION = "0.2.0"
+ns.FORMAT_VERSION = 2
 ns.Util = {}
 ns.collectors = {}
 local U = ns.Util
@@ -96,6 +96,57 @@ function U.one(fn, ...)
     return values[1], values.issues[1]
 end
 
+-- Read only requested public fields of structured values. Do not recursively
+-- copy unrelated tooltip colors, methods, GUIDs, or other opaque metadata.
+function U.tableReadable(value)
+    if not U.readable(value) then return false end
+    if type(value) ~= "table" then return false end
+    if type(canaccesstable) == "function" then
+        local ok, allowed = pcall(canaccesstable, value)
+        if not ok or not allowed then return false end
+    end
+    return true
+end
+
+function U.readField(value, key)
+    if not U.tableReadable(value) then return nil, "restricted or inaccessible table" end
+    local ok, result = pcall(function() return value[key] end)
+    if not ok or not U.readable(result) then return nil, "restricted or inaccessible field" end
+    return result
+end
+
+-- The projector must return detached, sanitized data, not the original object.
+function U.project(fn, projector, ...)
+    if type(fn) ~= "function" then return nil, "unsupported" end
+    local ok, value = pcall(fn, ...)
+    if not ok then return nil, "API call failed" end
+    if not U.readable(value) then return nil, "restricted" end
+    if value == nil then return nil, "not reported" end
+    if not U.tableReadable(value) then return nil, "restricted or inaccessible table" end
+    local success, result, reason = pcall(projector, value)
+    if not success then return nil, "structured read failed" end
+    return result, reason
+end
+
+-- Do not use # or ipairs on a potentially sparse or restricted API array.
+function U.publicIndices(value, limit)
+    if not U.tableReadable(value) then return nil, "restricted or inaccessible table" end
+    local indices, issue, visited = {}, nil, 0
+    local ok = pcall(function()
+        for key in pairs(value) do
+            visited = visited + 1
+            if visited > limit then issue = "scan limit reached"; break end
+            if not U.readable(key) then issue = "restricted index"
+            elseif type(key) == "number" and key >= 1 and key == math.floor(key) then
+                indices[#indices + 1] = key
+            end
+        end
+    end)
+    if not ok then return nil, "inaccessible indices" end
+    table.sort(indices)
+    return indices, issue
+end
+
 function U.number(value)
     if U.readable(value) and type(value) == "number" and value == value
         and value ~= math.huge and value ~= -math.huge then
@@ -128,6 +179,13 @@ function U.text(value, reason)
         return text ~= "" and text or "Unavailable (not reported)"
     end
     return "Unavailable (unsupported value)"
+end
+
+function U.decimal(value)
+    value = U.number(value)
+    if not value then return nil end
+    if value == math.floor(value) or math.abs(value) < 0.001 then return tostring(value) end
+    return (string.format("%.3f", value):gsub("0+$", ""):gsub("%.$", ""))
 end
 
 function U.percent(value)

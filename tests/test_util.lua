@@ -184,6 +184,35 @@ test("Markdown cells escape formatting and flatten line breaks", function()
     includes(R.escape("~~literal~~"), "\\~\\~literal\\~\\~", "Literal tildes became GFM strikethrough")
 end)
 
+test("tooltip projection ignores opaque metadata and reads surfaced text", function()
+    local lines, reason = ns.ReadTooltip(function()
+        return { opaque = function() error("must not inspect") end, lines = {
+            {leftText="Native text", leftColor={GetRGBA=function() end}},
+            {args={{field="leftText", stringVal="Use: Restores 546 mana over 21 sec."},
+                {field="rightColor", colorVal={GetRGBA=function() end}}}},
+            {type=1}, {type=11},
+            [6]={leftText="Armor", rightText="12"},
+        }}
+    end)
+    equal(reason, nil, "Color/method metadata must not mark readable text incomplete")
+    equal(#lines, 3)
+    equal(lines[2], "Use: Restores 546 mana over 21 sec.")
+    equal(lines[3], "Armor — 12")
+end)
+
+test("tooltip projection never substitutes another representation for denied text", function()
+    local lines, reason = ns.ReadTooltip(function()
+        return {lines={{leftText=secret, args={{field="leftText", stringVal="must not escape"}}},
+            {leftText="Readable"}}}
+    end)
+    equal(#lines, 1)
+    equal(lines[1], "Readable")
+    assert(reason)
+    local section = R.section("test", "Tooltip")
+    ns.AddTooltip(section, function() return {lines={{type=19}, {leftText="Readable"}}} end)
+    equal(section.status, "partial", "Unprocessed typed lines remain an explicit gap")
+end)
+
 test("public zero and false do not make a section partial", function()
     local section = R.section("values", "Values")
     R.field(section, "Zero", 0)

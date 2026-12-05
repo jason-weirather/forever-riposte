@@ -1,6 +1,6 @@
 # Development
 
-Forever Riposte is a native Lua addon for World of Warcraft: Forever. The initial target is interface `16001` / game version `1.60.1`; record the exact build used for every live-client check. The first MVP emphasizes a reliable Markdown export and explicit gaps. It is not yet the exhaustive character archive described in the broader project plan.
+Forever Riposte is a native Lua addon for World of Warcraft: Forever. The initial target is interface `16001` / game version `1.60.1`; record the exact build used for every live-client check. This iteration emphasizes a reliable Markdown export and explicit gaps. It is not yet the exhaustive character archive described in the broader project plan.
 
 ## Working layout
 
@@ -32,7 +32,7 @@ python3 scripts/package.py
 
 The test runner loads the actual TOC-listed addon files in Lua 5.1 with simulated WoW APIs. Each suite gets a fresh runtime. Lupa is a development dependency only and is excluded from the addon ZIP. These checks can catch collection and formatting errors, but they do not prove that a particular Forever build exposes the same APIs or reproduces a simulator's widget behavior. No local server or game connection is used.
 
-Useful fixtures include missing APIs, restricted values, uncached items, an empty bag or quest log, long Unicode text, multiple report parts, and a failing collector. A failure in one section should leave the rest of the report usable and explain the gap.
+Useful fixtures include missing APIs, restricted values, uncached items, an empty bag or quest log, long Unicode text, unexpected widget truncation, matching/distinct item stacks, tooltip projections, and a failing collector. A failure in one section should leave the rest of the report usable and explain the gap.
 
 ## Package the addon
 
@@ -55,7 +55,7 @@ Do not distribute a generic source-repository ZIP as the installable addon. Curs
 2. Capture `/run print(GetBuildInfo())` and enable `/console scriptErrors 1` while testing.
 3. Open `/riposte` out of combat. Check identity and several stats against the character panel, equipment against tooltips, bags against inventory, and quests against the quest log.
 4. Change a piece of gear or a quest objective, refresh, and confirm the report changes. Check that missing item data has an explicit status and resolves on a later refresh when the client supplies it.
-5. Select and copy the report into a plain text editor. For a long report, copy every part in sequence; verify that the final section is present and text was not silently cut off. Check non-ASCII names and normal Mac/Windows copy shortcuts.
+5. Select and copy the report into a plain text editor. For a long report, select once and copy once; verify that the end marker is present and text was not silently cut off. Compare item effects against normal hovered tooltips (especially crates, elixirs and consumables). Verify native coordinates, spell costs and regeneration labels against the character/spellbook UI. Check non-ASCII names and normal Mac/Windows copy shortcuts.
 6. Check a character without an active pet, an empty or small quest log, and a character with more equipment/talents/spells. Confirm that empty and unavailable states are distinguishable.
 7. Attempt to open or refresh during combat and verify the addon's stated behavior without protected-action or secret-value errors. Leave combat and confirm normal export works again.
 8. Test alongside the player's usual addons, then with only Forever Riposte enabled if an error appears. Save the first error and exact reproduction steps.

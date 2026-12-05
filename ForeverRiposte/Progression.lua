@@ -101,16 +101,18 @@ ns.RegisterCollector("quests", "Active quests", function(section)
     local total = count(section, sizes and sizes[1], 2000, "Quest-log entry")
     local reported = sizes and U.number(sizes[2])
     if reported then R.field(section, "Accepted quests reported by client", reported) end
-    local quests, seen, collapsed = {}, {}, 0
+    local quests, seen, collapsed, header = {}, {}, 0, nil
     for index = 1, total do
         local info = one(issues, "Quest-log entries", api.GetInfo, index)
         if type(info) == "table" then
             if info.isHeader then
+                header = type(info.title) == "string" and info.title or nil
                 if info.isCollapsed then collapsed = collapsed + 1 end
             else
                 local id = U.number(info.questID)
                 if id and id > 0 and not seen[id] then
                     seen[id] = true
+                    info.logHeader = header
                     quests[#quests + 1] = info
                 elseif not id then
                     issues["One or more quest IDs were unavailable."] = true
@@ -134,6 +136,7 @@ ns.RegisterCollector("quests", "Active quests", function(section)
     for _, info in ipairs(quests) do
         local id = info.questID
         R.heading(section, text(info.title) .. " (quest " .. id .. ")")
+        if info.logHeader then R.field(section, "Quest-log group", info.logHeader) end
         R.field(section, "Level", info.difficultyLevel or info.level)
         if U.number(info.suggestedGroup) and info.suggestedGroup > 0 then
             R.field(section, "Suggested group size", info.suggestedGroup)
@@ -192,7 +195,7 @@ ns.RegisterCollector("quests", "Active quests", function(section)
     end
     R.note(section, "This lists accepted quests, including their tracked status. " ..
         "Completed objectives are distinct from a quest being turned in. " ..
-        "Full narrative and reward-item details are not collected in this version.")
+        "Quest-log groups are client headings, not necessarily objective or turn-in locations. Full narrative and reward-item details are not collected in this version.")
     if #quests == 0 then empty(section, issues, "No active quests were reported.") end
     finish(section, issues)
 end)
@@ -390,7 +393,7 @@ ns.RegisterCollector("spellbook", "Spellbook", function(section)
         R.note(section, "The player spellbook bank identifier is unavailable.", "unsupported")
         return
     end
-    local rows, descriptions, seen = {}, {}, {}
+    local rows, descriptions, mechanics, seen = {}, {}, {}, {}
     local function append(slot, bank, category)
         local key = bank .. ":" .. slot
         if seen[key] then return end
@@ -409,6 +412,44 @@ ns.RegisterCollector("spellbook", "Spellbook", function(section)
         rows[#rows + 1] = {text(category), text(slot), text(info.name), text(info.subName),
             text(spellID or info.actionID), spellID and yesno(known) or "Not a spell",
             yesno(info.isPassive), yesno(info.isOffSpec)}
+        if spellID and known == true and info.isPassive == false then
+            local cast, cd, gcd, costsText
+            local spellInfo, spellWhy = one(issues, "Spell cast/range data", C_Spell and C_Spell.GetSpellInfo, spellID)
+            if type(spellInfo) == "table" then
+                cast = U.number(spellInfo.castTime)
+            end
+            if not cast then issue(issues, "Spell cast time", spellWhy or "not reported") end
+            local cooldown, cdWhy = call(issues, "Base spell cooldown", GetSpellBaseCooldown, spellID)
+            if cooldown then cd, gcd = U.number(cooldown[1]), U.number(cooldown[2]) end
+            if not cd or not gcd then issue(issues, "Base cooldown/GCD", cdWhy or "not reported") end
+            local costs, costWhy
+            if type(api.GetSpellBookItemPowerCost) == "function" then
+                costs, costWhy = one(issues, "Spellbook power costs", api.GetSpellBookItemPowerCost, slot, bank)
+            else
+                costs, costWhy = one(issues, "Spell power costs", C_Spell and C_Spell.GetSpellPowerCost, spellID)
+            end
+            local parts = {}
+            if type(costs) == "table" then
+                for _, cost in ipairs(array(costs)) do
+                    if type(cost) == "table" then
+                        local label = text(cost.name or cost.type)
+                        if not U.number(cost.cost) or (not cost.name and not U.number(cost.type)) then
+                            issue(issues, "Power cost fields", "not reported")
+                        end
+                        local summary = label .. " " .. text(cost.cost)
+                        if U.number(cost.minCost) and cost.minCost ~= cost.cost then summary = summary .. " (min " .. text(cost.minCost) .. ")" end
+                        if U.number(cost.costPercent) and cost.costPercent ~= 0 then summary = summary .. "; " .. text(cost.costPercent) .. "% base max" end
+                        if U.number(cost.costPerSec) and cost.costPerSec ~= 0 then summary = summary .. "; " .. text(cost.costPerSec) .. "% base max/sec" end
+                        if U.number(cost.requiredAuraID) and cost.requiredAuraID > 0 then summary = summary .. "; requires aura " .. text(cost.requiredAuraID) .. " (present: " .. yesno(cost.hasRequiredAura) .. ")" end
+                        parts[#parts + 1] = summary
+                    end
+                end
+            end
+            costsText = #parts > 0 and table.concat(parts, "; ") or "No cost entries returned (not assumed free)"
+            if costWhy then costsText = costsText .. "; " .. text(nil, costWhy) end
+            mechanics[#mechanics + 1] = {text(category), text(info.name), text(info.subName), text(spellID),
+                text(cast and cast / 1000), text(cd and cd / 1000), text(gcd and gcd / 1000), costsText}
+        end
         if type(api.GetSpellBookItemDescription) == "function" then
             local description = one(issues, "Spell descriptions", api.GetSpellBookItemDescription, slot, bank)
             if type(description) == "string" and description ~= "" then
@@ -438,6 +479,11 @@ ns.RegisterCollector("spellbook", "Spellbook", function(section)
     if #rows > 0 then
         R.table(section, {"Category", "Slot", "Spell / action", "Rank / subtext", "Spell / action ID",
             "Known", "Passive", "Off-spec"}, rows)
+        if #mechanics > 0 then
+            R.heading(section, "Known active spell mechanics")
+            R.table(section, {"Category", "Spell", "Rank", "ID", "Cast (s)", "Base cooldown (s)", "Base GCD (s)", "Reported power costs"}, mechanics)
+            R.note(section, "Cast time and power costs are current API values, cooldowns/GCD are unmodified base values. No live cooldown or secret combat state is queried; tooltips can contain additional conditions and reagent costs.")
+        end
         for _, detail in ipairs(descriptions) do
             R.heading(section, detail[1])
             R.text(section, detail[2])

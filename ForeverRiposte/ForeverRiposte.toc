@@ -2,7 +2,7 @@
 ## Title: Forever Riposte
 ## Notes: A readable Markdown snapshot of your character's permitted state.
 ## Author: Jason Weirather
-## Version: 0.1.0
+## Version: 0.2.0
 ## X-License: Apache-2.0
 
 Util.lua

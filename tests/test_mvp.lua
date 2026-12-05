@@ -25,6 +25,8 @@ GetSubZoneText = function() return "Cathedral Square" end
 GetBindLocation = function() return "Goldshire" end
 GetInstanceInfo = function() return "Stormwind City", "none", 0, "", 0, 0, false, 0 end
 GetGuildInfo = function() return nil end
+C_Map = {GetBestMapForUnit=function() return 84 end,
+    GetPlayerMapPosition=function() return {x=0.45678, y=0.12345, GetXY=function() error("No method copying needed") end} end}
 UnitHealthMax = function() return 1200 end
 UnitPowerType = function() return 0, "MANA" end
 UnitPowerMax = function() return 2100 end
@@ -40,6 +42,9 @@ for _, name in ipairs({"GetCritChance", "GetRangedCritChance", "GetMeleeHaste", 
 end
 GetSpellBonusHealing = function() return 42 end
 GetManaRegen = function() return 12, 4 end
+GetPowerRegen = function() return 12, 4 end
+GetHealthRegen = function() return 7.298013, 1.2 end
+GetHealthRegenFromSpirit = function() return 5.5, 0 end
 GetSpellBonusDamage = function(school) return school * 5 end
 GetSpellCritChance = function() return 4.25 end
 UnitResistance = function() return 1, 2, 3, 4 end
@@ -85,13 +90,14 @@ C_Item = {
     end,
 }
 ITEM_MOD_INTELLECT_SHORT, ITEM_MOD_SPIRIT_SHORT = "Intellect", "Spirit"
+C_Spell = {GetSpellDescription = function(id) if id == 439 then return "Restores 120 to 160 health." end end}
 C_Container = {
     GetContainerNumSlots = function(bag) return bag == 0 and 3 or bag == 1 and 4 or 0 end,
     GetBagName = function(bag) return bag == 0 and "Backpack" or nil end,
     GetContainerNumFreeSlots = function(bag) return bag == 0 and 1 or 4 end,
     GetContainerItemInfo = function(bag, slot)
-        if bag == 0 and slot == 1 then return {itemID=100, itemName="Scholar's Hood of Spirit", hyperlink=linkB, stackCount=1, isBound=false} end
-        if bag == 0 and slot == 2 then return {itemID=200, itemName="Healing Potion", hyperlink=potion, stackCount=5, isBound=false} end
+        if bag == 0 and slot == 1 then return {itemID=100, itemName="Scholar's Hood of Spirit", hyperlink=linkB, stackCount=1, isBound=false, isLocked=false} end
+        if bag == 0 and slot == 2 then return {itemID=200, itemName="Healing Potion", hyperlink=potion, stackCount=5, isBound=false, isLocked=false} end
     end,
     GetContainerItemDurability = function(bag, slot) if slot == 1 then return 30, 30 end end,
 }
@@ -108,11 +114,21 @@ RequestRaidInfo = function() C_Timer.After(0.02, function() W.event("UPDATE_INST
 local character = rendered("character")
 check(contains(character, "Dixie") and contains(character, "Priest"), "Priest identity")
 check(contains(character, "12g 34s 56c"), "Money units")
+check(contains(character, "Map X, Y (0-100): 45.68, 12.35"), "Readable map coordinates")
+local positionFn = C_Map.GetPlayerMapPosition
+C_Map.GetPlayerMapPosition = function() return {x={__secret=true}, y=0.1} end
+check(contains(rendered("character"), "Map X, Y (0-100): Unavailable"), "Restricted coordinate is not exported")
+C_Map.GetPlayerMapPosition = positionFn
 check(contains(character, "Rested experience: None reported"), "A successful nil can represent absent rested XP")
 local stats = rendered("statistics")
 check(contains(stats, "Current health: Unavailable (restricted by client)"), "Restricted live health is explicit")
 check(contains(stats, "| Holy | 10 | 4.25% | 3 |"), "Resistance uses effective return three")
 check(contains(stats, "Effective armor: 350"), "Armor tuple mapping")
+check(contains(stats, "Current (API)"), "No unverified base attribute label")
+check(contains(stats, "Health regeneration (API healthRegen): 7.298"), "Health regeneration rounds for display")
+check(contains(stats, "Combat health regeneration (API combatHealthRegen): 1.2"), "Combat regeneration distinct")
+check(contains(stats, "Spirit combat health regeneration (API combatHealthRegen): 0"), "Spirit regeneration zero retained")
+check(not contains(stats, "Primary resource base regeneration"), "Do not duplicate mana regeneration")
 check(contains(rendered("auras"), "Stamina increased.\n\n10 minutes remaining."), "Tooltip blank lines survive")
 check(W.section(ns, "pet").status == "empty", "Unsummoned pet is empty")
 class, hasPet = "Warlock", true
@@ -123,11 +139,63 @@ local equipment = rendered("equipment")
 local bags = rendered("bags")
 check(contains(equipment, "item:100:0:0:0:0:0:1:0:35"), "Equipped variant is preserved")
 check(contains(bags, "item:100:0:0:0:0:0:999:0:35"), "Bag variant with same ID is preserved")
-check(contains(equipment, "| ITEM\\_MOD\\_INTELLECT\\_SHORT | Intellect | 7 |"), "Equipped stats")
-check(contains(bags, "| ITEM\\_MOD\\_SPIRIT\\_SHORT | Spirit | 8 |"), "Bag suffix stats")
+check(contains(equipment, "| Intellect | 7 |"), "Equipped stats")
+check(contains(bags, "| Spirit | 8 |"), "Bag suffix stats")
 check(contains(bags, "Count: 5") and contains(bags, "Associated item spell ID: 439"), "Consumable count and use spell")
 check(W.section(ns, "bags").count == 2, "Empty slots are not invented records")
 for _, query in ipairs(queries) do check(type(query) == "string", "Full links, not just IDs, select item variants") end
+
+-- Associated item-spell descriptions and conservative inventory grouping.
+check(contains(bags, "Restores 120 to 160 health."), "Public associated spell description")
+local originalInfo, originalDurability = C_Container.GetContainerItemInfo, C_Container.GetContainerItemDurability
+C_Container.GetContainerItemInfo = function(bag, slot)
+    if bag == 0 and slot == 3 then
+        return {itemID=200, itemName="Healing Potion", hyperlink=potion, stackCount=7, isBound=false, isLocked=false}
+    end
+    return originalInfo(bag, slot)
+end
+local merged = rendered("bags")
+check(contains(merged, "Count: 12") and contains(merged, "0:2 x5, 0:3 x7"), "Identical readable stacks merge across slots")
+check(contains(merged, "Item groups: 2") and contains(merged, "Occupied slots: 3"), "Groups preserve distinct slot counts")
+local duplicateInfo = C_Container.GetContainerItemInfo
+C_Container.GetContainerItemInfo = function(bag, slot)
+    local info = duplicateInfo(bag, slot)
+    if info and slot == 3 then info.isBound = true end
+    return info
+end
+check(contains(rendered("bags"), "Item groups: 3"), "Different binding prevents merging")
+C_Container.GetContainerItemInfo = function(bag, slot)
+    local info = duplicateInfo(bag, slot)
+    if info and slot == 3 then info.isLocked = true end
+    return info
+end
+check(contains(rendered("bags"), "Item groups: 3"), "Different client lock flags prevent merging")
+C_Container.GetContainerItemInfo = function(bag, slot)
+    local info = duplicateInfo(bag, slot)
+    if info and slot == 3 then info.isLocked = nil end
+    return info
+end
+check(contains(rendered("bags"), "Item groups: 3"), "Incomplete records do not merge")
+C_Container.GetContainerItemInfo = duplicateInfo
+C_Container.GetContainerItemDurability = function(bag, slot)
+    if slot == 3 then return 20, 30 end
+    return originalDurability(bag, slot)
+end
+check(contains(rendered("bags"), "Item groups: 3"), "Different durability prevents merging")
+C_Container.GetContainerItemDurability = originalDurability
+C_Container.GetContainerItemInfo = originalInfo
+ItemLocation = {CreateFromBagAndSlot=function(_,bag,slot) return {bag=bag,slot=slot} end}
+C_Spell.GetSpellDescriptionForItemLocation = function(id, loc)
+    assert(id == 439 and loc.bag == 0 and loc.slot == 2)
+    return "Restores 155 health for this item."
+end
+local specific = rendered("bags")
+check(contains(specific, "Associated spell description (item location): Restores 155 health for this item."), "Location-specific description")
+C_Spell.GetSpellDescriptionForItemLocation = function() return {__secret=true} end
+local denied = rendered("bags")
+check(contains(denied, "Associated spell description (item location): Unavailable") and not contains(denied, "120 to 160"), "No alternate description after denied specific query")
+C_Spell.GetSpellDescriptionForItemLocation = nil
+ItemLocation = nil
 
 -- Restriction and failure paths retain uncertainty rather than claiming emptiness.
 local normalInfo = C_Container.GetContainerItemInfo
@@ -162,24 +230,24 @@ for _, frame in ipairs(W.frames) do
         if frame.text == "Close" then close = frame end
     end
 end
-check(edit and selectAll and refresh and previous and nextButton and close, "Copy window controls created")
-local large = string.rep("Synthetic UTF-8: 猫 🐾\n", 5000)
+check(edit and selectAll and refresh and close and not previous and not nextButton, "Single-copy controls created")
+local large = string.rep("Synthetic UTF-8: 猫 🐾\n", 5000) .. "<!-- End of Forever Riposte snapshot -->\n"
 ns.UI.SetReport(large)
-local parts = ns.UI.SplitText(large)
-check(edit.text == parts[1] and not previous.enabled and nextButton.enabled, "First chunk controls")
+check(edit.text == large and selectAll.enabled, "One widget retains all bytes")
 selectAll.scripts.OnClick()
-check(edit.focus and edit.selection[1] == 0, "Select all uses native focus and selection")
+check(edit.focus and edit.selection[1] == 0 and edit.selection[2] == nil, "Select all uses native full selection")
 edit.text = "accidental typing"
 edit.scripts.OnTextChanged(edit, true)
-check(edit.text == parts[1], "Accidental edits cannot change the report")
-local copied = {edit.text}
-for index = 2, #parts do
-    nextButton.scripts.OnClick()
-    copied[#copied + 1] = edit.text
-end
-check(table.concat(copied) == large and not nextButton.enabled, "Button navigation copies every byte")
-previous.scripts.OnClick()
-check(edit.text == parts[#parts - 1], "Previous chunk button")
+check(edit.text == large, "Accidental edits cannot change the report")
+-- Model a client with an unexpected edit box limit. Do not silently export
+-- a truncated string, and preserve the original report in addon memory.
+local setText = edit.SetText
+edit.SetText = function(self, value) setText(self, value:sub(1, 24000)) end
+ns.UI.SetReport(large)
+check(not selectAll.enabled and edit.text == "" and ns.UI.GetReport() == large, "Unexpected native truncation is detected and not offered for copy")
+edit.SetText = setText
+ns.UI.SetReport(large)
+check(edit.text == large and selectAll.enabled, "A later successful report restores the copy control")
 close.scripts.OnClick()
 check(not ForeverRiposteExportFrame.shown and not edit.focus, "Closing releases edit focus")
 ns.UI.SetReport(report)

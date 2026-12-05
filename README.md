@@ -2,7 +2,7 @@
 
 A World of Warcraft: Forever addon that turns your character's readable state into Markdown you can select, copy, and paste into a chat or document.
 
-**This is the first MVP, not the final exhaustive exporter.** It targets Forever's `1.60.1` API and interface `16001`. It has not yet been tested in the live game client. Missing or restricted information should be reported explicitly rather than presented as an empty inventory, a zero stat, or completed progress.
+**This is version 0.2.0, an iteration on the first MVP.** It targets Forever's `1.60.1` API and interface `16001`. The previous build produced a live-client export; this revision still requires live validation. Missing or restricted information should be reported explicitly rather than presented as an empty inventory, a zero stat, or completed progress.
 
 ## Install and try it
 
@@ -18,7 +18,7 @@ You only need the game and the addon files. Python, Lua development tools, and a
 
    The `.lua` files belong beside that `.toc` file. An extra enclosing repository or ZIP folder will prevent the game from finding the addon.
 4. Start WoW, enable **Forever Riposte** in the AddOns list, and log in.
-5. Out of combat, enter `/riposte`. Click **Select All**, then use your normal copy shortcut (`Ctrl+C` / `Cmd+C`) and paste into a text editor or chat. If the report has multiple parts, copy each part in order.
+5. Out of combat, enter `/riposte`. Click **Select All**, then use your normal copy shortcut (`Ctrl+C` / `Cmd+C`) and paste into a text editor or chat. The entire report is in one edit box, without pagination. Verify the final `<!-- End of Forever Riposte snapshot -->` marker after pasting. If the client fails to retain the full document, copying is disabled and a warning is shown.
 
 The window contains Markdown source, ready to copy. Its appearance in the game is a plain text editor; a Markdown-aware destination renders its headings and tables.
 
@@ -33,25 +33,33 @@ The window contains Markdown source, ready to copy. Its appearance in the game i
 
 Refresh after changing gear, accepting or progressing a quest, or changing talents. Collection briefly retries pending item and instance data, then keeps the report fixed. If information is still pending, let the client load it and refresh again. Starting combat cancels an in-progress collection and preserves the previous report; use `/riposte` again after combat.
 
-## What's in this MVP
+## What's in this version
 
 The collectors request the following information through the client API. Availability varies with the installed build and character; an implemented section does not guarantee that every field is exposed.
 
 | Section | Intended coverage |
 | --- | --- |
-| Character | Identity, level, location, experience, and readable character statistics. |
+| Character | Identity, level, location including permitted map coordinates, experience, and readable character statistics. |
 | Resources and pet | Maximum resources and available details about the current pet. |
-| Equipment | Equipped slots, item identifiers, available item properties, and readable tooltip text. |
-| Bags | Carried items and available item details. |
-| Quests | The active quest log, objectives, and progress exposed by the client. |
+| Equipment | Equipped slots, exact item variants, available item properties, readable native tooltip text, and associated spell descriptions when exposed. |
+| Bags | Carried items and available details, grouped only when complete readable item records match; retains every observed slot and quantity. |
+| Quests | The active quest log, original log groups, objectives, and progress exposed by the client. |
 | Completed quests | Returned completion IDs, sorted and deduplicated; no invented turn-in history. |
-| Build | Available talents and known spells. |
+| Build | Available talents and known spells, reported cast times, base cooldowns and resource costs for known active spells. |
 | Other progress | Skills/professions, reputation, and current instance saves where supported. |
 | Auras | Readable current buffs/debuffs, durations, and tooltip text. |
 
 This version does **not** reconstruct past dungeon runs or provide a bank cache. A current instance save is not a complete dungeon history. A quest ready for turn-in is not the same as a quest already handed in. Combat restrictions and secret values remain restrictions even if other fields are readable out of combat.
 
 The report includes your character information. Review it before sharing; copy and paste are under your control. The addon does not require an account, an AI service, or a companion application.
+
+## Changes in 0.2.0
+
+- One copy operation, including long reports. No arbitrary 24 KB page limit.
+- Read only tooltip text fields and documented text arguments, ignoring opaque display metadata. Native typed lines may still be incomplete; associated spell descriptions are supplemental, not a guarantee of full item effects.
+- Compact inventory records without dropping different item variants, binding, durability or slot quantities. Redundant item metadata and zero combat ratings are omitted; spell descriptions and full item variant strings remain.
+- Distinguish native current/effective attributes and the two health-regeneration returns. Mana regeneration is not duplicated as combat regeneration.
+- Map coordinates, quest-log groups, and spell mechanics where exposed. No current cooldown, forbidden health, or gameplay action queries.
 
 ## Troubleshooting
 

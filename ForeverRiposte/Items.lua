@@ -15,7 +15,7 @@ local function durability(s, fn, ...)
     end
 end
 
-local function item(s, ctx, id, link, fallbackName)
+local function item(s, ctx, id, link, fallbackName, equipped, bag, slot)
     R.field(s, "Item ID", id)
     -- Keep the complete variant, including enchant, suffix and bonus fields.
     -- The clickable WoW markup itself is deliberately not exported.
@@ -33,23 +33,26 @@ local function item(s, ctx, id, link, fallbackName)
     end
     if reason then R.note(s, "Some item properties are unavailable: " .. reason .. ".", "partial") end
     if values and name then
-        local properties = {
-            {3, "Quality ID"}, {4, "Base item level"}, {5, "Required level"},
-            {6, "Type"}, {7, "Subtype"}, {8, "Maximum stack size"},
-            {12, "Class ID"}, {13, "Subclass ID"}, {14, "Binding type ID"},
-        }
-        for _, property in ipairs(properties) do
-            R.field(s, property[2], values[property[1]], values.issues[property[1]])
-        end
-        if values[9] and values[9] ~= "" then R.field(s, "Equip location key", values[9]) end
+        local quality = U.number(values[3])
+        local qualities = {[0]="Poor", "Common", "Uncommon", "Rare", "Epic", "Legendary", "Artifact", "Heirloom", "WoW Token"}
+        local qualityName = quality and U.copy(_G["ITEM_QUALITY" .. quality .. "_DESC"])
+        if type(qualityName) ~= "string" then qualityName = qualities[quality] or quality end
+        R.field(s, "Quality", qualityName, values.issues[3])
+        R.field(s, "Required level", values[5], values.issues[5])
+        R.field(s, "Type", values[6] or values[12], values.issues[6])
+        R.field(s, "Subtype", values[7] or values[13], values.issues[7])
+        R.field(s, "Binding type ID", values[14], values.issues[14])
+        if not equipped and values[9] and values[9] ~= "" then R.field(s, "Equip location key", values[9]) end
         R.field(s, "Vendor value per item", U.money(values[11]), values.issues[11])
         if values[16] then R.field(s, "Item set ID", values[16]) end
-        if values[17] ~= nil then R.field(s, "Crafting reagent", values[17]) end
+        if values[17] == true then R.field(s, "Crafting reagent", true) end
         if type(values[18]) == "string" and values[18] ~= "" then R.field(s, "Description", values[18]) end
-        local detailed = api("GetDetailedItemLevelInfo")
-        if type(detailed) == "function" then
-            local level, why = U.one(detailed, query)
-            if level or why then R.field(s, "Effective item level", level, why) end
+        local level, why = U.one(api("GetDetailedItemLevelInfo"), query)
+        if level ~= nil and level == values[4] then
+            R.field(s, "Item level (base and effective)", level)
+        else
+            R.field(s, "Base item level", values[4], values.issues[4])
+            R.field(s, "Effective item level", level, why)
         end
     end
     if link then
@@ -58,10 +61,9 @@ local function item(s, ctx, id, link, fallbackName)
             local rows = {}
             for _, key in ipairs(U.keys(stats)) do
                 local label = type(key) == "string" and U.copy(_G[key]) or nil
-                rows[#rows + 1] = { key, type(label) == "string" and label or key, U.text(stats[key]) }
+                rows[#rows + 1] = { type(label) == "string" and label or key, U.text(stats[key]) }
             end
-            if #rows > 0 then R.table(s, { "Client stat key", "Stat", "Value" }, rows)
-            else R.text(s, "No structured stat entries reported; readable effects follow in the tooltip.") end
+            if #rows > 0 then R.table(s, { "Stat", "Value" }, rows) end
         elseif why then R.note(s, "Structured item stats: " .. U.text(nil, why), "partial") end
         if why and type(stats) == "table" then R.note(s, "Some structured item stats are unavailable.", "partial") end
     end
@@ -69,7 +71,32 @@ local function item(s, ctx, id, link, fallbackName)
         local spell, why = U.call(api("GetItemSpell"), query)
         if spell and spell[1] then
             R.field(s, "Associated item spell", spell[1])
-            R.field(s, "Associated item spell ID", spell[2])
+            R.field(s, "Associated item spell ID", spell[2], spell.issues[2])
+            -- Prefer the documented item-location-specific description when
+            -- supported. The location is constructed only from observed indices;
+            -- no raw restricted item handles or tooltip metadata are passed.
+            if U.number(spell[2]) then
+                local description, descReason, label
+                local locationFn = ItemLocation and (equipped and ItemLocation.CreateFromEquipmentSlot or ItemLocation.CreateFromBagAndSlot)
+                local specific = C_Spell and C_Spell.GetSpellDescriptionForItemLocation
+                if type(locationFn) == "function" and type(specific) == "function" then
+                    local ok, rawLocation
+                    if equipped then ok, rawLocation = pcall(locationFn, ItemLocation, slot)
+                    else ok, rawLocation = pcall(locationFn, ItemLocation, bag, slot) end
+                    if ok and U.tableReadable(rawLocation) then
+                        description, descReason = U.one(specific, spell[2], rawLocation)
+                        label = "Associated spell description (item location)"
+                    else descReason = "item location unavailable" end
+                else
+                    description, descReason = U.one(C_Spell and C_Spell.GetSpellDescription, spell[2])
+                    label = "Associated spell description (not item-specific)"
+                end
+                if type(description) == "string" and U.clean(description) ~= "" then
+                    R.field(s, label, description, descReason)
+                else
+                    R.field(s, label or "Associated spell description", nil, descReason or "not loaded or not reported")
+                end
+            end
         elseif why then R.note(s, "Item spell: " .. U.text(nil, why), "partial") end
     end
 end
@@ -102,13 +129,12 @@ ns.RegisterCollector("equipment", "Equipment and item details", function(s, ctx)
         else
             found = found + 1
             local link, linkReason = U.one(GetInventoryItemLink, "player", slot)
-            item(s, ctx, id, link)
+            item(s, ctx, id, link, nil, true, nil, slot)
             if linkReason then R.note(s, "Item link: " .. U.text(nil, linkReason), "partial") end
             local quantity, quantityReason = U.one(GetInventoryItemCount, "player", slot)
             R.field(s, "Count", quantity, quantityReason)
             durability(s, GetInventoryItemDurability, slot)
-            local tooltip, tooltipReason = U.one(C_TooltipInfo and C_TooltipInfo.GetInventoryItem, "player", slot)
-            ns.AddTooltip(s, tooltip, tooltipReason)
+            ns.AddTooltip(s, C_TooltipInfo and C_TooltipInfo.GetInventoryItem, "player", slot)
         end
     end
     s.count = found
@@ -126,7 +152,7 @@ ns.RegisterCollector("bags", "Carried bags and items", function(s, ctx)
     local bags = {0, 1, 2, 3, 4}
     local reagent = Enum and Enum.BagIndex and U.number(Enum.BagIndex.ReagentBag)
     if reagent == 5 then bags[#bags + 1] = reagent end
-    local found = 0
+    local found, groups, bySignature = 0, {}, {}
     for _, bag in ipairs(bags) do
         local slots, slotsReason = U.one(api.GetContainerNumSlots, bag)
         slots = U.number(slots)
@@ -145,21 +171,49 @@ ns.RegisterCollector("bags", "Carried bags and items", function(s, ctx)
                 local info, reason = U.one(api.GetContainerItemInfo, bag, slot)
                 if type(info) == "table" then
                     found = found + 1
-                    R.heading(s, "Bag " .. bag .. ", slot " .. slot .. ": " .. U.text(info.itemName or info.itemID))
-                    R.field(s, "Count", info.stackCount)
-                    if info.isBound ~= nil then R.field(s, "Bound", info.isBound) end
-                    item(s, ctx, info.itemID, info.hyperlink, info.itemName)
-                    if reason then R.note(s, "Some container item fields are unavailable.", "partial") end
-                    durability(s, api.GetContainerItemDurability, bag, slot)
-                    local tooltip, why = U.one(C_TooltipInfo and C_TooltipInfo.GetBagItem, bag, slot)
-                    ns.AddTooltip(s, tooltip, why)
+                    local detail = R.section("item", "Item details")
+                    R.field(detail, "Bound", info.isBound)
+                    R.field(detail, "Container locked (client flag)", info.isLocked)
+                    item(detail, ctx, info.itemID, info.hyperlink, info.itemName, false, bag, slot)
+                    if reason then R.note(detail, "Some container item fields are unavailable.", "partial") end
+                    durability(detail, api.GetContainerItemDurability, bag, slot)
+                    ns.AddTooltip(detail, C_TooltipInfo and C_TooltipInfo.GetBagItem, bag, slot)
+                    local quantity = U.number(info.stackCount)
+                    local signature
+                    -- Never combine by base item ID alone. Require an exact
+                    -- observed link, binding and matching readable properties,
+                    -- durability, lock status, effects and descriptions. Unknown
+                    -- quantities or partial records remain separate.
+                    if detail.status == "complete" and U.number(info.itemID) and
+                        type(info.hyperlink) == "string" and info.hyperlink:find("|Hitem:", 1, true) and
+                        type(info.isBound) == "boolean" and quantity and quantity > 0 then
+                        signature = info.hyperlink .. "\n" .. R.render({sections = {detail}, client="signature", locale="", timestamp="", elapsed=0})
+                    end
+                    local group = signature and bySignature[signature]
+                    if not group then
+                        group = { detail = detail, name = info.itemName or info.itemID,
+                            count = quantity, locations = {} }
+                        groups[#groups + 1] = group
+                        if signature then bySignature[signature] = group end
+                    else group.count = group.count + quantity end
+                    group.locations[#group.locations + 1] = string.format("%d:%d x%s", bag, slot, U.text(quantity))
                 elseif reason or info ~= nil then
                     R.field(s, "Bag " .. bag .. ", slot " .. slot, nil, reason or "unavailable")
                 end
             end
         end
     end
+    R.heading(s, "Carried items (identical observed stacks grouped)")
+    R.field(s, "Occupied slots", found)
+    R.field(s, "Item groups", #groups)
+    for _, group in ipairs(groups) do
+        R.heading(s, U.text(group.name))
+        R.field(s, "Count", group.count)
+        R.field(s, "Locations (bag:slot x count)", table.concat(group.locations, ", "))
+        for _, block in ipairs(group.detail.blocks) do s.blocks[#s.blocks + 1] = block end
+        if group.detail.status ~= "complete" and s.status == "complete" then s.status = "partial" end
+    end
     s.count = found
     if found == 0 and s.status == "complete" then s.status = "empty" end
-    R.note(s, "Only the backpack and equipped carried bags are queried. Bank, keyring, mailbox and account storage are outside this MVP.")
+    R.note(s, "Only carried bags are queried. Counts are occupied slots; groups retain all readable slot locations. Incomplete item records are not merged. The client lock flag can indicate a temporary transaction lock, not a user sell-protection setting. Bank, keyring, mailbox and account storage are outside this version.")
 end)

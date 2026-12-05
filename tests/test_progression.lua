@@ -126,7 +126,9 @@ C_Traits = {
     SetSelection = forbidden,
     CommitConfig = forbidden,
 }
-C_Spell = {GetSpellName = function(id) return "Spell " .. id end}
+C_Spell = {GetSpellName = function(id) return "Spell " .. id end,
+    GetSpellInfo = function() return {castTime=1500} end}
+GetSpellBaseCooldown = function() return 6000, 1500 end
 Enum = {SpellBookSpellBank = {Player = 0, Pet = 1}}
 C_SpellBook = {
     GetNumSpellBookSkillLines = function() return 1 end,
@@ -145,6 +147,10 @@ C_SpellBook = {
     end,
     IsSpellKnown = function(id) return id ~= 21 end,
     GetSpellBookItemDescription = function() return "Spell text." end,
+    GetSpellBookItemPowerCost = function(slot, bank)
+        return {{name=bank == 1 and "FOCUS" or "MANA", cost=40, minCost=30,
+            costPercent=5, costPerSec=1, requiredAuraID=123, hasRequiredAura=false}}
+    end,
     HasPetSpells = function() return 1, "Pet" end,
 }
 C_SkillInfo = {
@@ -181,6 +187,7 @@ local snapshots = {}
 for _, id in ipairs(ids) do snapshots[id] = collect(id) end
 local quest = snapshots.quests
 equal(quest.count, 3, "Accepted quests exclude headers")
+equal(fields(quest, "Quest-log group")[1], "Zone", "Quest retains its original log heading")
 equal(quest.status, "partial", "Restricted objective marks quest section partial")
 local objectives = blocks(quest, "table")[1].rows
 equal(#objectives, 2, "Sparse objectives retain later readable entries")
@@ -210,6 +217,12 @@ local spellRows = blocks(book, "table")[1].rows
 equal(spellRows[2][6], "No", "Spellbook membership does not mean known")
 equal(spellRows[3][6], "Not a spell", "Flyout action is not misclassified as a spell")
 equal(spellRows[4][1], "Pet", "Pet bank is enumerated")
+local mechanics = blocks(book, "table")[2].rows
+equal(#mechanics, 2, "Only known active spells have mechanics")
+equal(mechanics[1][5], "1.5", "Cast milliseconds converted to seconds")
+equal(tonumber(mechanics[1][6]), 6, "Base cooldown milliseconds converted to seconds")
+expect(mechanics[1][8]:find("MANA 40 (min 30)", 1, true), "Power cost is rank/slot-specific")
+expect(mechanics[1][8]:find("requires aura 123 (present: No)", 1, true), "Conditional costs retain their condition")
 equal(snapshots.skills.count, 1, "Profession rank is retained")
 equal(snapshots.reputation.count, 1, "Reputation header is omitted")
 equal(blocks(snapshots.reputation, "table")[1].rows[1][3], "Friendly", "Reputation reaction is readable")

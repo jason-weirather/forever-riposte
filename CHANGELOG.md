@@ -1,5 +1,14 @@
 # Changelog
 
+## 0.2.0 — 2026-12-05
+
+- Removed 24 KB pagination: one verified complete edit-box document, with explicit failure on unexpected widget truncation.
+- Project readable tooltip text only, including documented text arguments; add public item-location-specific or generic associated spell descriptions.
+- Group complete matching carried stacks with exact variant identity, binding, transaction-lock and durability details; retain original slot quantities. Remove redundant metadata.
+- Clarify stat terminology, omit reported zero combat ratings, separate native health/combat-health regeneration and avoid duplicated mana regeneration.
+- Add permitted map coordinates, quest-log group labels and known active spell cost/cast/base cooldown metadata.
+- Update fixtures and format version to 2. Live verification of this revision is pending.
+
 ## 0.1.0 — 2026-12-05
 
 First MVP for manual Forever client testing, targeting interface 16001.

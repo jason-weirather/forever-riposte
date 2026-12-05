@@ -4,99 +4,37 @@ local _, ns = ...
 local UI = {}
 ns.UI = UI
 
-local DEFAULT_CHUNK_BYTES = 24000
 local WINDOW_NAME = "ForeverRiposteExportFrame"
-local state = {
-    report = "",
-    parts = { "" },
-    part = 1,
-}
-
--- Parts concatenate to the original text, without headings or added newlines.
--- The limit counts bytes. Four bytes is the minimum so a UTF-8 codepoint fits.
--- Prefer a complete line; exceptionally long lines are split at codepoints.
-function UI.SplitText(text, limit)
-    assert(type(text) == "string", "SplitText expects a string")
-    limit = tonumber(limit) or DEFAULT_CHUNK_BYTES
-    assert(limit == limit and limit < math.huge and limit > -math.huge, "SplitText expects a finite limit")
-    limit = math.max(4, math.floor(limit))
-
-    if #text == 0 then
-        return { "" }
-    end
-
-    local parts = {}
-    local first = 1
-    while first <= #text do
-        local last = math.min(first + limit - 1, #text)
-        if last < #text then
-            -- If the next byte continues a codepoint, put that whole
-            -- codepoint in the next part instead.
-            local nextByte = string.byte(text, last + 1)
-            while last >= first and nextByte and nextByte >= 128 and nextByte <= 191 do
-                last = last - 1
-                nextByte = string.byte(text, last + 1)
-            end
-
-            -- Malformed UTF-8 must not cause an infinite loop. The renderer
-            -- normally supplies valid UTF-8; preserve all bytes even here.
-            if last < first then
-                last = math.min(first + limit - 1, #text)
-            end
-
-            local candidate = string.sub(text, first, last)
-            local newline = string.match(candidate, "^.*()\n")
-            if newline then
-                last = first + newline - 1
-            elseif string.byte(text, last) == 13 and string.byte(text, last + 1) == 10 and last > first then
-                last = last - 1
-            end
-        end
-        parts[#parts + 1] = string.sub(text, first, last)
-        first = last + 1
-    end
-    return parts
-end
-
-local function currentPart()
-    return state.parts[state.part] or ""
-end
+local state = { report = "" }
 
 local function updateControls()
-    if not state.window then
-        return
-    end
-
-    local partText = string.format("Part %d of %d", state.part, #state.parts)
+    if not state.window then return end
     if state.busy then
-        state.status:SetText(state.busy .. "  |  " .. partText)
+        state.status:SetText(state.busy)
+    elseif state.displayError then
+        state.status:SetText("The client did not retain the full report. Copy disabled; please report this issue.")
     elseif state.report == "" then
         state.status:SetText("No export yet. Refresh to collect a character snapshot.")
     else
-        state.status:SetText(string.format("%s  |  %d bytes in this part  |  %d bytes total", partText, #currentPart(), #state.report))
+        state.status:SetText(string.format("Ready | %d bytes | One complete report", #state.report))
     end
-
-    if #state.parts > 1 then
-        state.instructions:SetText("Select all, then use your system's copy shortcut. Copy every part in order; join them without adding text.")
-    else
-        state.instructions:SetText("Select all, then use your system's copy shortcut. The report stays fixed until you refresh it.")
-    end
-
-    state.previous:SetEnabled(state.part > 1)
-    state.next:SetEnabled(state.part < #state.parts)
-    state.selectAll:SetEnabled(state.report ~= "")
+    state.instructions:SetText("Select all, then use your normal copy shortcut. The complete report stays fixed until refresh.")
+    state.selectAll:SetEnabled(state.report ~= "" and not state.displayError and not state.busy)
     state.refresh:SetEnabled(not state.busy)
 end
 
-local function showPart(index)
-    state.part = math.max(1, math.min(index, #state.parts))
-    if not state.window then
-        return
-    end
-
+-- Verify the edit box retains the entire document. Never silently copy a
+-- truncated result or introduce arbitrary page boundaries.
+local function populate()
+    if not state.window then return end
     state.settingText = true
     state.edit:ClearFocus()
-    state.edit:SetText(currentPart())
+    local ok = pcall(state.edit.SetText, state.edit, state.report)
+    local actual, reason = ns.Util.one(state.edit.GetText, state.edit)
+    state.displayError = not ok or reason ~= nil or actual ~= state.report
+    if state.displayError then
+        pcall(state.edit.SetText, state.edit, "")
+    end
     state.edit:SetCursorPosition(0)
     state.settingText = nil
     state.scroll:UpdateScrollChildRect()
@@ -132,7 +70,6 @@ local function createWindow()
     end
     local width = math.max(1, math.min(900, parentWidth - 32))
     local height = math.max(1, math.min(650, parentHeight - 32))
-    local compact = width < 560
     frame:SetSize(width, height)
     frame:SetPoint("CENTER")
     frame:SetFrameStrata("DIALOG")
@@ -198,7 +135,7 @@ local function createWindow()
 
     local scroll = CreateFrame("ScrollFrame", nil, frame, "UIPanelScrollFrameTemplate")
     scroll:SetPoint("TOPLEFT", 16, -110)
-    scroll:SetPoint("BOTTOMRIGHT", -36, compact and 84 or 50)
+    scroll:SetPoint("BOTTOMRIGHT", -36, 50)
 
     local edit = CreateFrame("EditBox", nil, scroll)
     edit:SetMultiLine(true)
@@ -222,11 +159,8 @@ local function createWindow()
         if userInput and not state.settingText then
             -- Native selection/copy shortcuts still work. Accidental typing,
             -- cutting, or pasting cannot alter the frozen export.
-            state.settingText = true
-            self:SetText(currentPart())
-            self:SetCursorPosition(0)
-            self:HighlightText(0)
-            state.settingText = nil
+            populate()
+            self:HighlightText(0, 0)
         end
         scroll:UpdateScrollChildRect()
     end)
@@ -262,20 +196,10 @@ local function createWindow()
 
     local selectAll = button(frame, "Select all", 110)
     local refresh = button(frame, "Refresh", 82)
-    local previous = button(frame, "Previous", 78)
-    local nextPart = button(frame, "Next", 62)
-    if compact then
-        selectAll:SetPoint("BOTTOMLEFT", 16, 46)
-        refresh:SetPoint("BOTTOMRIGHT", -16, 46)
-        previous:SetPoint("BOTTOMLEFT", 16, 14)
-        nextPart:SetPoint("BOTTOMRIGHT", -16, 14)
-    else
-        selectAll:SetPoint("BOTTOMLEFT", 16, 14)
-        refresh:SetPoint("LEFT", selectAll, "RIGHT", 8, 0)
-        nextPart:SetPoint("BOTTOMRIGHT", -16, 14)
-        previous:SetPoint("RIGHT", nextPart, "LEFT", -8, 0)
-    end
+    selectAll:SetPoint("BOTTOMLEFT", 16, 14)
+    refresh:SetPoint("BOTTOMRIGHT", -16, 14)
     selectAll:SetScript("OnClick", function()
+        if state.busy or state.displayError or state.report == "" then return end
         edit:SetFocus()
         edit:SetCursorPosition(0)
         edit:HighlightText(0)
@@ -284,12 +208,6 @@ local function createWindow()
         if not state.busy and type(ns.Refresh) == "function" then
             ns.Refresh()
         end
-    end)
-    previous:SetScript("OnClick", function()
-        showPart(state.part - 1)
-    end)
-    nextPart:SetScript("OnClick", function()
-        showPart(state.part + 1)
     end)
     frame:SetScript("OnHide", function()
         edit:ClearFocus()
@@ -303,8 +221,6 @@ local function createWindow()
     state.instructions = instructions
     state.selectAll = selectAll
     state.refresh = refresh
-    state.previous = previous
-    state.next = nextPart
 
     if type(UISpecialFrames) == "table" then
         local registered = false
@@ -318,7 +234,7 @@ local function createWindow()
             table.insert(UISpecialFrames, WINDOW_NAME)
         end
     end
-    showPart(state.part)
+    populate()
 end
 
 function UI.Show()
@@ -339,9 +255,8 @@ function UI.SetReport(markdown, snapshot)
     assert(type(markdown) == "string", "SetReport expects Markdown text")
     state.report = markdown
     state.snapshot = snapshot
-    state.parts = UI.SplitText(markdown)
     state.busy = nil
-    showPart(1)
+    populate()
 end
 
 function UI.GetReport()

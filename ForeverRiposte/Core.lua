@@ -163,5 +163,5 @@ SLASH_FOREVERRIPOSTE2 = "/friposte"
 SlashCmdList.FOREVERRIPOSTE = function(message)
     local command = string.lower((message or ""):match("^%s*(.-)%s*$"))
     if command == "" or command == "refresh" then ns.Open()
-    else say("Use /riposte (or /friposte) to open a fresh Markdown snapshot out of combat. /riposte refresh collects again; select and copy every report part in order.") end
+    else say("Use /riposte (or /friposte) to open a fresh Markdown snapshot out of combat. /riposte refresh collects again; select all and copy the complete report.") end
 end
