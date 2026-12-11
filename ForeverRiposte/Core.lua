@@ -4,6 +4,7 @@ local U, R, UI = ns.Util, ns.Report, ns.UI
 local generation, collecting, changes = 0, false, 0
 local raidReady = false
 local MAX_PASSES = 3
+local activeMode = "compact"
 
 local function say(message)
     if DEFAULT_CHAT_FRAME and type(DEFAULT_CHAT_FRAME.AddMessage) == "function" then
@@ -29,18 +30,31 @@ local function clientLabel()
     return U.text(v[1]) .. " (build " .. U.text(v[2]) .. "; interface " .. U.text(v[4]) .. ")", v[4]
 end
 
-function ns.Refresh()
+function ns.Refresh(mode)
     if U.inCombat() then
         say("Collect a snapshot out of combat. Use /riposte again after combat.")
         return
     end
+    if mode ~= nil and mode ~= "compact" and mode ~= "full" then
+        say("Choose /riposte for compact output or /riposte full for full details.")
+        return
+    end
+    activeMode = mode or activeMode
+    -- Capture the choice for this generation; retries cannot change its mode.
+    local exportMode = activeMode
     UI.Show()
     generation = generation + 1
     local token, started = generation, U.now()
     local initialChanges = changes
     local requested, requestCount = {}, 0
+    local requestedSpells, spellRequestCount = {}, 0
     collecting, raidReady = true, false
     UI.SetBusy("Collecting character snapshot...")
+    -- Only the bank module decides whether bank access is presently allowed.
+    -- Away from the bank this leaves the last observed per-character cache as-is.
+    if ns.Bank and type(ns.Bank.RequestRefresh) == "function" then
+        pcall(ns.Bank.RequestRefresh)
+    end
     -- A standard read request for the player's instance-save cache, once per
     -- explicit export. It does not enter/reset an instance or alter a lockout.
     local raidRequest = U.call(RequestRaidInfo)
@@ -60,9 +74,10 @@ function ns.Refresh()
         local client, interface = clientLabel()
         local snapshot = {
             client = client, locale = U.one(GetLocale), timestamp = U.timestamp(),
-            sections = {}, elapsed = 0,
+            sections = {}, elapsed = 0, mode = exportMode,
         }
-        local ctx = { pendingItems = {}, pendingItemCount = 0 }
+        local ctx = { pendingItems = {}, pendingItemCount = 0,
+            pendingSpells = {}, pendingSpellCount = 0, mode = exportMode }
         function ctx.requestItem(id)
             id = U.number(id)
             if not id or id <= 0 or id ~= math.floor(id) then return end
@@ -74,6 +89,23 @@ function ns.Refresh()
             requested[id] = true
             requestCount = requestCount + 1
             U.call(C_Item and C_Item.RequestLoadItemDataByID, id)
+        end
+        function ctx.requestSpell(id)
+            id = U.number(id)
+            if not id or id <= 0 or id ~= math.floor(id) then return false end
+            local request = C_Spell and C_Spell.RequestLoadSpellData
+            if type(request) ~= "function" then return false end
+            if not ctx.pendingSpells[id] then
+                ctx.pendingSpells[id] = true
+                ctx.pendingSpellCount = ctx.pendingSpellCount + 1
+            end
+            if requestedSpells[id] or spellRequestCount >= 500 then return false end
+            requestedSpells[id] = true
+            spellRequestCount = spellRequestCount + 1
+            -- Only observed public IDs whose text is absent, never guessed IDs
+            -- or a retry through a different route after access was denied.
+            local result = U.call(request, id)
+            return result ~= nil
         end
 
         local index = 1
@@ -98,14 +130,20 @@ function ns.Refresh()
                 return
             end
 
-            if pass < MAX_PASSES and (ctx.pendingItemCount > 0 or (raidRequested and not raidReady)) then
-                UI.SetBusy("Waiting briefly for item and instance data...")
+            if pass < MAX_PASSES and (ctx.pendingItemCount > 0 or ctx.pendingSpellCount > 0 or ctx.bankPending or (raidRequested and not raidReady)) then
+                UI.SetBusy("Waiting briefly for item, spell, bank and instance data...")
                 later(0.5, runPass)
                 return
             end
             local notices = {}
             if ctx.pendingItemCount > 0 then
                 notices[#notices + 1] = ctx.pendingItemCount .. " item IDs still lack full details. Their entries are retained; refresh after the client loads them."
+            end
+            if ctx.pendingSpellCount > 0 then
+                notices[#notices + 1] = ctx.pendingSpellCount .. " observed spell IDs still lack readable descriptions. Bounded loading retries have finished; missing text is not assumed to be an absent effect."
+            end
+            if ctx.bankPending then
+                notices[#notices + 1] = "The bank capture has not finished. Any bank inventory shown is the last successfully observed snapshot; refresh after capture finishes."
             end
             if changes ~= initialChanges then
                 notices[#notices + 1] = "Character state changed during collection. Sections may reflect different moments; refresh while standing still for a more consistent report."
@@ -130,8 +168,12 @@ function ns.Refresh()
     later(0.15, runPass)
 end
 
-function ns.Open()
-    ns.Refresh()
+function ns.Open(mode)
+    ns.Refresh(mode or "compact")
+end
+
+function ns.GetMode()
+    return activeMode
 end
 
 local events = CreateFrame("Frame")
@@ -139,6 +181,8 @@ for _, event in ipairs({
     "PLAYER_REGEN_DISABLED", "UPDATE_INSTANCE_INFO", "PLAYER_EQUIPMENT_CHANGED",
     "BAG_UPDATE_DELAYED", "QUEST_LOG_UPDATE", "TRAIT_CONFIG_UPDATED",
     "PLAYER_TALENT_UPDATE", "PLAYER_LEVEL_UP", "UNIT_AURA", "UNIT_PET",
+    "BANKFRAME_OPENED", "BANKFRAME_CLOSED", "BANK_TABS_CHANGED", "BANK_TAB_SETTINGS_UPDATED",
+    "PLAYERBANKSLOTS_CHANGED", "BAG_CONTAINER_UPDATE",
 }) do
     -- Older clients may reject an event name. Failure here does not prevent
     -- capability-detected collection or the more conservative combat guard.
@@ -162,6 +206,8 @@ SLASH_FOREVERRIPOSTE1 = "/riposte"
 SLASH_FOREVERRIPOSTE2 = "/friposte"
 SlashCmdList.FOREVERRIPOSTE = function(message)
     local command = string.lower((message or ""):match("^%s*(.-)%s*$"))
-    if command == "" or command == "refresh" then ns.Open()
-    else say("Use /riposte (or /friposte) to open a fresh Markdown snapshot out of combat. /riposte refresh collects again; select all and copy the complete report.") end
+    if command == "" or command == "compact" then ns.Open("compact")
+    elseif command == "full" or command == "diagnostics" then ns.Open("full")
+    elseif command == "refresh" then ns.Refresh()
+    else say("Use /riposte (or /friposte) for a compact Markdown snapshot; /riposte full includes detailed metadata and diagnostics. /riposte refresh keeps the selected view. Both views copy as one complete report, out of combat.") end
 end

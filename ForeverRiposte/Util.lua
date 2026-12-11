@@ -1,7 +1,7 @@
 -- SPDX-License-Identifier: Apache-2.0
 local _, ns = ...
-ns.VERSION = "0.2.0"
-ns.FORMAT_VERSION = 2
+ns.VERSION = "0.4.0"
+ns.FORMAT_VERSION = 4
 ns.Util = {}
 ns.collectors = {}
 local U = ns.Util
@@ -156,11 +156,29 @@ end
 
 function U.clean(value)
     if not U.readable(value) or type(value) ~= "string" then return "" end
-    return (value:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[%w_]+:", "")
+    local text = value:gsub("|c%x%x%x%x%x%x%x%x", ""):gsub("|cn[%w_]+:", "")
         :gsub("|r", ""):gsub("|H.-|h(.-)|h", "%1")
         :gsub("|T.-|t", ""):gsub("|A.-|a", "")
         :gsub("|n", "\n"):gsub("\r\n", "\n"):gsub("\r", "\n")
-        :gsub("[%z\1-\8\11\12\14-\31\127]", ""))
+        :gsub("[%z\1-\8\11\12\14-\31\127]", "")
+    if text:find("|4", 1, true) then
+        local locale = U.one(GetLocale)
+        -- Only resolve the simple English form with an immediately preceding
+        -- number. Other locales can have different rules and three forms.
+        if locale == "enUS" or locale == "enGB" then
+            text = text:gsub("(%d[%d%.,]*)(%s*)|4([^:;]*):([^:;]*);", function(number, gap, one, many)
+                local value = tonumber(number)
+                if not value then return number .. gap .. one .. "/" .. many end
+                return number .. gap .. (value == 1 and one or many)
+            end)
+        end
+        -- Keep all alternatives when grammar is ambiguous rather than guessing
+        -- from a distant number or discarding words the client supplied.
+        text = text:gsub("|4([^;]+);", function(forms)
+            return (forms:gsub(":", "/"))
+        end)
+    end
+    return text
 end
 
 function U.text(value, reason)

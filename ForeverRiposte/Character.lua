@@ -62,7 +62,7 @@ ns.RegisterCollector("character", "Character and location", function(s)
     s.count = 1
 end)
 
-ns.RegisterCollector("statistics", "Character statistics", function(s)
+ns.RegisterCollector("statistics", "Character statistics", function(s, ctx)
     R.note(s, "Current character-sheet values. School-specific bonuses are kept separate; item tooltips are not summed into an unbuffed baseline.")
     field(s, "Maximum health", UnitHealthMax, "player")
     -- The shipped Forever declaration makes UnitHealth unconditionally secret.
@@ -104,23 +104,43 @@ ns.RegisterCollector("statistics", "Character statistics", function(s)
     if power and type(power[2]) == "string" and power[2] ~= "MANA" and type(GetPowerRegen) == "function" then
         outputs(s, GetPowerRegen, { "Primary resource base regeneration (per second)", "Primary resource casting regeneration (per second)" })
     end
-    if type(GetHealthRegen) == "function" then
-        outputs(s, GetHealthRegen, { "Health regeneration (API healthRegen)", "Combat health regeneration (API combatHealthRegen)" })
-        if type(GetHealthRegenFromSpirit) == "function" then
-            outputs(s, GetHealthRegenFromSpirit, { "Spirit health regeneration (API healthRegen)", "Spirit combat health regeneration (API combatHealthRegen)" })
+    if not ctx or ctx.mode ~= "compact" then
+        local regenRows = {}
+        for _, name in ipairs({ "GetHealthRegen", "GetHealthRegenFromSpirit" }) do
+            if type(_G[name]) == "function" then
+                local values, reason = U.call(_G[name])
+                for index, returnedName in ipairs({ "healthRegen", "combatHealthRegen" }) do
+                    regenRows[#regenRows + 1] = { name .. "()", index, returnedName,
+                        U.text(values and values[index], values and values.issues[index] or reason) }
+                    if not values or values[index] == nil or reason then s.status = "partial" end
+                end
+            end
         end
-        R.note(s, "Health regeneration values are native API returns; exact units and racial/buff contributions require live-client verification. Spirit returns, when present, are shown separately, not summed or subtracted.")
+        if #regenRows > 0 then
+            R.heading(s, "Health regeneration diagnostics (unvalidated)")
+            R.table(s, { "API function", "Return index", "Declared return name", "Raw value" }, regenRows)
+            R.note(s, "These health-regeneration returns are diagnostic data, not verified health-per-second rates. Units, scaling and racial/buff contributions require a live-client comparison. Values are not divided, summed, or used to infer a racial bonus.")
+        end
+    else
+        R.note(s, "Health regeneration is not yet validated; raw API function names and return indices are available in the full export.")
     end
     local schools = { "Physical", "Holy", "Fire", "Nature", "Frost", "Shadow", "Arcane" }
     rows = {}
     for i, school in ipairs(schools) do
-        local damage, damageReason = U.one(GetSpellBonusDamage, i)
-        local crit, critReason = U.one(GetSpellCritChance, i)
-        local resistance, resistanceReason = U.call(UnitResistance, "player", i - 1)
-        rows[#rows + 1] = { school, U.text(damage, damageReason), U.text(U.percent(crit), critReason),
-            U.text(resistance and resistance[3], resistanceReason) }
+        -- School 1 is physical: its resistance is armor, already reported by
+        -- UnitArmor above. Do not label it as a magical resistance/spell crit.
+        if i > 1 then
+            local damage, damageReason = U.one(GetSpellBonusDamage, i)
+            local crit, critReason = U.one(GetSpellCritChance, i)
+            local resistance, resistanceReason = U.call(UnitResistance, "player", i - 1)
+            rows[#rows + 1] = { school, U.text(U.decimal(damage), damageReason), U.text(U.percent(crit), critReason),
+                U.text(resistance and U.decimal(resistance[3]), resistance and resistance.issues[3] or resistanceReason) }
+            if damage == nil or crit == nil or not resistance or resistance[3] == nil or damageReason or critReason or resistanceReason then
+                s.status = "partial"
+            end
+        end
     end
-    R.table(s, { "School", "Bonus spell damage", "Spell critical chance", "Effective resistance" }, rows)
+    R.table(s, { "Magic school", "Bonus spell damage", "Spell critical chance", "Effective resistance" }, rows)
     if type(GetCombatRating) == "function" then
         rows = {}
         local ratingNames = { "CR_DEFENSE_SKILL", "CR_DODGE", "CR_PARRY", "CR_BLOCK", "CR_HIT_MELEE", "CR_HIT_RANGED", "CR_HIT_SPELL", "CR_CRIT_MELEE", "CR_CRIT_RANGED", "CR_CRIT_SPELL", "CR_HASTE_MELEE", "CR_HASTE_RANGED", "CR_HASTE_SPELL", "CR_EXPERTISE", "CR_RESILIENCE_CRIT_TAKEN" }
@@ -167,65 +187,199 @@ local function tooltipSide(line, side)
     return nil, issue
 end
 
+local scanTooltip, scanUnavailable
+local scanName = "ForeverRiposteScanTooltip"
+local nativeAccessors = {
+    { "GetBagItem", "SetBagItem" }, { "GetInventoryItem", "SetInventoryItem" },
+    { "GetUnitBuff", "SetUnitBuff" }, { "GetUnitDebuff", "SetUnitDebuff" },
+    { "GetSpellByID", "SetSpellByID" }, { "GetSpellBookItem", "SetSpellBookItem" },
+}
+
+local function nativeTooltip(fn, ...)
+    if U.inCombat() then return nil, "native tooltip not read during combat" end
+    local accessor
+    for _, names in ipairs(nativeAccessors) do
+        if C_TooltipInfo and type(fn) == "function" and fn == C_TooltipInfo[names[1]] then
+            accessor = names[2]
+            break
+        end
+    end
+    if not accessor then return nil, "native accessor unavailable" end
+    -- Only observed, already-public scalar arguments may be sent to a native
+    -- tooltip. This is not an alternate way to request a denied secret value.
+    for index = 1, select("#", ...) do
+        local value = select(index, ...)
+        if not U.readable(value) then return nil, "restricted argument" end
+        local kind = type(value)
+        if kind ~= "nil" and kind ~= "string" and kind ~= "number" and kind ~= "boolean" then
+            return nil, "unsupported tooltip argument"
+        end
+    end
+    if not scanTooltip then
+        if scanUnavailable or type(CreateFrame) ~= "function" then return nil, "native tooltip unsupported" end
+        if _G[scanName] ~= nil then scanUnavailable = true; return nil, "native tooltip name unavailable" end
+        local ok, frame = pcall(CreateFrame, "GameTooltip", scanName, UIParent, "GameTooltipTemplate")
+        if not ok or not U.readable(frame) then scanUnavailable = true; return nil, "native tooltip unavailable" end
+        -- These methods belong to our own frame. A simulated/minimal client
+        -- without the real tooltip implementation should simply use raw text.
+        if not frame or type(frame.SetOwner) ~= "function" or type(frame.ClearLines) ~= "function" or
+            type(frame.NumLines) ~= "function" or type(frame.SetAlpha) ~= "function" or type(frame.Hide) ~= "function" then
+            if frame and type(frame.Hide) == "function" then pcall(frame.Hide, frame) end
+            scanUnavailable = true
+            return nil, "native tooltip unsupported"
+        end
+        scanTooltip = frame
+        scanTooltip.supportsDataRefresh = false
+        scanTooltip.supportsItemComparison = false
+        if not pcall(scanTooltip.SetAlpha, scanTooltip, 0) then
+            pcall(scanTooltip.Hide, scanTooltip)
+            scanTooltip, scanUnavailable = nil, true
+            return nil, "native tooltip unavailable"
+        end
+        pcall(scanTooltip.Hide, scanTooltip)
+    end
+    local tooltip = scanTooltip
+    if type(tooltip[accessor]) ~= "function" then return nil, "native accessor unavailable" end
+    local ok = pcall(tooltip.SetOwner, tooltip, UIParent, "ANCHOR_NONE")
+    if ok then ok = pcall(tooltip.ClearLines, tooltip) end
+    local called, result
+    if ok then called, result = pcall(tooltip[accessor], tooltip, ...) end
+    local lines, issue = {}, nil
+    if not ok or not called then
+        issue = "native tooltip query failed"
+    elseif not U.readable(result) then
+        issue = "restricted native tooltip result"
+    elseif result == false then
+        issue = "native tooltip not reported"
+    else
+        local count, why = U.one(tooltip.NumLines, tooltip)
+        count = U.number(count)
+        if not count or count < 0 or count ~= math.floor(count) then
+            issue = why or "native tooltip line count unavailable"
+        else
+            if count > 512 then issue = "native tooltip scan limit reached" end
+            for index = 1, math.min(count, 512) do
+                local sides = {}
+                for _, side in ipairs({ "Left", "Right" }) do
+                    local font = _G[scanName .. "Text" .. side .. index]
+                    if not U.readable(font) then issue = issue or "restricted native tooltip text"
+                    elseif font ~= nil then
+                        local text, textReason = U.one(function() return font:GetText() end)
+                        if textReason then issue = issue or textReason
+                        elseif type(text) == "string" then sides[side] = U.clean(text) end
+                    end
+                end
+                local left, right = sides.Left or "", sides.Right or ""
+                if left ~= "" or right ~= "" then
+                    lines[#lines + 1] = left ~= "" and (left .. (right ~= "" and (" — " .. right) or "")) or right
+                end
+            end
+        end
+    end
+    -- Never leave the helper displaying a different item or buff, even after
+    -- an API failure. We do not operate on the player's shared GameTooltip.
+    pcall(tooltip.Hide, tooltip)
+    pcall(tooltip.ClearLines, tooltip)
+    return #lines > 0 and lines or nil, issue, true
+end
+
 function ns.ReadTooltip(fn, ...)
-    return U.project(fn, function(data)
+    local metadata = { source = "structured", entries = {}, effectLines = 0, nativeAdded = 0, blocked = false }
+    local lines, reason = U.project(fn, function(data)
         local lines, why = U.readField(data, "lines")
-        if not U.tableReadable(lines) then return nil, why or "tooltip lines not reported" end
+        if not U.tableReadable(lines) then metadata.blocked = true; return nil, why or "tooltip lines not reported" end
         local indices, issue = U.publicIndices(lines, 512)
-        if not indices then return nil, issue end
+        if not indices then metadata.blocked = true; return nil, issue end
+        if issue then metadata.blocked = true end
         local result = {}
         for _, index in ipairs(indices) do
             local line, lineReason = U.readField(lines, index)
-            if lineReason then issue = issue or lineReason
+            if lineReason then metadata.blocked = true; issue = issue or lineReason
             elseif U.tableReadable(line) then
                 local left, lr = tooltipSide(line, "leftText")
                 local right, rr = tooltipSide(line, "rightText")
-                issue = issue or lr or rr
+                local kind, kr = U.readField(line, "type")
+                if lr or rr or kr then metadata.blocked = true end
+                issue = issue or lr or rr or kr
+                kind = U.number(kind)
                 left, right = left or "", right or ""
                 if left ~= "" or right ~= "" then
-                    result[#result + 1] = left ~= "" and (left .. (right ~= "" and (" — " .. right) or "")) or right
+                    local text = left ~= "" and (left .. (right ~= "" and (" — " .. right) or "")) or right
+                    result[#result + 1] = text
+                    metadata.entries[#metadata.entries + 1] = { text = text, type = kind, index = index, source = "structured" }
+                    if kind == 34 or kind == 44 or kind == 45 or kind == 46 then
+                        metadata.effectLines = metadata.effectLines + 1
+                    end
                 elseif not lr and not rr then
-                    local kind, kr = U.readField(line, "type")
                     -- Blank and decorative lines need not have text. Other
                     -- typed lines can require native UI processing; flag this.
-                    if kr or (kind ~= nil and kind ~= 0 and kind ~= 1 and kind ~= 11) then
+                    if kr or (kind ~= nil and kind ~= 0 and kind ~= 1 and kind ~= 11 and kind ~= 23) then
                         issue = issue or kr or "native typed line has no readable text"
                     end
                 end
-            else issue = issue or "inaccessible tooltip line" end
+            else metadata.blocked = true; issue = issue or "inaccessible tooltip line" end
         end
         if #result == 0 then return nil, issue or "no readable tooltip text" end
         return result, issue
     end, ...)
+    -- Rendering is supplementary, never a retry through another route after a
+    -- restriction or failed structured query. Native FontString:GetText can
+    -- itself be secret; nativeTooltip checks that before using any result.
+    if lines and not metadata.blocked then
+        local native, why, attempted = nativeTooltip(fn, ...)
+        metadata.nativeIssue, metadata.nativeAttempted = why, attempted or false
+        if attempted and why then
+            reason = reason or why
+            metadata.blocked = true
+        end
+        if native then
+            local seen = {}
+            for _, text in ipairs(lines) do seen[text] = true end
+            for _, text in ipairs(native) do
+                if not seen[text] then
+                    seen[text] = true
+                    lines[#lines + 1] = text
+                    metadata.entries[#metadata.entries + 1] = { text = text, source = "native tooltip" }
+                    metadata.nativeAdded = metadata.nativeAdded + 1
+                end
+            end
+            if metadata.nativeAdded > 0 then metadata.source = "structured + native tooltip" end
+        end
+    else
+        metadata.blocked = true
+    end
+    return lines, reason, metadata
 end
 
 function ns.AddTooltip(s, fn, ...)
-    local lines, why = ns.ReadTooltip(fn, ...)
+    local lines, why, metadata = ns.ReadTooltip(fn, ...)
     if lines then
         R.text(s, table.concat(lines, "\n"))
+        local block = s.blocks[#s.blocks]
+        block.tooltip, block.tooltipMeta = true, metadata
     end
     if why or not lines then
         R.note(s, "Tooltip text incomplete: " .. (why or "not reported") .. ".", "partial")
     end
-    return lines ~= nil
+    return lines ~= nil, lines, why, metadata
 end
 
-ns.RegisterCollector("auras", "Readable buffs and debuffs", function(s)
+ns.RegisterCollector("auras", "Readable buffs and debuffs", function(s, ctx)
     if not C_UnitAuras or type(C_UnitAuras.GetAuraDataByIndex) ~= "function" then
         R.note(s, "The aura query API is unavailable on this client.", "unsupported")
         return
     end
-    local count = 0
+    local count, effectCount, recordsComplete = 0, 0, true
     for _, filter in ipairs({ "HELPFUL", "HARMFUL" }) do
         R.heading(s, filter == "HELPFUL" and "Buffs" or "Debuffs")
         local found = 0
         for index = 1, 255 do
             local aura, reason = U.one(C_UnitAuras.GetAuraDataByIndex, "player", index, filter)
             if not aura then
-                if reason then R.note(s, "Aura enumeration stopped: " .. reason .. ".", "partial") end
+                if reason then recordsComplete = false; R.note(s, "Aura enumeration stopped: " .. reason .. ".", "partial") end
                 break
             end
-            if type(aura) ~= "table" then R.note(s, "Aura data is unavailable.", "partial"); break end
+            if type(aura) ~= "table" then recordsComplete = false; R.note(s, "Aura data is unavailable.", "partial"); break end
             found, count = found + 1, count + 1
             R.heading(s, (filter == "HELPFUL" and "Buff: " or "Debuff: ") .. U.text(aura.name))
             R.field(s, "Spell ID", aura.spellId)
@@ -234,12 +388,30 @@ ns.RegisterCollector("auras", "Readable buffs and debuffs", function(s)
             if expiration and expiration > 0 then R.field(s, "Remaining at collection", U.duration(expiration - U.now()))
             elseif expiration == 0 then R.field(s, "Duration", "No expiration reported")
             else R.field(s, "Duration", nil, "restricted or unavailable") end
-            if reason then R.note(s, "Some aura fields are unavailable.", "partial") end
+            if aura.name == nil or aura.spellId == nil or aura.applications == nil or expiration == nil then
+                recordsComplete = false
+            end
+            if reason then recordsComplete = false; R.note(s, "Some aura fields are unavailable.", "partial") end
             local fn = C_TooltipInfo and (filter == "HELPFUL" and C_TooltipInfo.GetUnitBuff or C_TooltipInfo.GetUnitDebuff)
-            ns.AddTooltip(s, fn, "player", index, filter)
-            if index == 255 then R.note(s, "Aura scan reached its bounded limit; additional auras may exist.", "partial") end
+            local _, _, tooltipReason, metadata = ns.AddTooltip(s, fn, "player", index, filter)
+            if metadata and metadata.effectLines > 0 and not tooltipReason then
+                effectCount = effectCount + 1
+            elseif not reason and ctx and type(ctx.requestSpell) == "function" and metadata and not metadata.blocked and U.number(aura.spellId) then
+                -- Loading only an observed spell may populate its aura tooltip.
+                -- A generic spell description is not an active aura magnitude.
+                ctx.requestSpell(aura.spellId)
+            end
+            if index == 255 then recordsComplete = false; R.note(s, "Aura scan reached its bounded limit; additional auras may exist.", "partial") end
         end
         if found == 0 then R.text(s, "No readable entries returned for this filter.") end
+    end
+    R.heading(s, "Aura coverage")
+    R.table(s, { "Scope", "Status", "Records" }, {
+        { "Aura records", recordsComplete and (count == 0 and "empty" or "complete") or "partial", count },
+        { "Identified aura effect text", recordsComplete and effectCount == count and (count == 0 and "empty" or "complete") or "partial", effectCount .. " / " .. count },
+    })
+    if effectCount < count then
+        R.note(s, "Aura names and timers are not effect descriptions. Some effects were not returned as readable typed description lines; any other readable tooltip text is retained, but its completeness is unverified. Generic spell descriptions are not substituted for active aura magnitudes.", "partial")
     end
     s.count = count
     if count == 0 and s.status == "complete" then s.status = "empty" end

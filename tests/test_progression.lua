@@ -196,7 +196,7 @@ local tracked = fields(quest, "Tracked")
 equal(tracked[1], "Yes", "Watch enum zero means tracked")
 equal(tracked[2], "No", "Successful nil watch means untracked")
 equal(tracked[3], "No", "Untracked quests are still included")
-equal(fields(quest, "Objectives complete / ready to turn in")[2], "Yes", "Completion flag is retained")
+equal(fields(quest, "Quest complete (client flag)")[2], "Yes", "Completion flag is retained")
 
 equal(snapshots.completed_quests.count, 3, "Completed IDs are deduplicated")
 equal(snapshots.completed_quests.status, "partial", "Redacted completion flag marks partial")

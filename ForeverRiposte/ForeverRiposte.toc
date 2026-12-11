@@ -2,13 +2,15 @@
 ## Title: Forever Riposte
 ## Notes: A readable Markdown snapshot of your character's permitted state.
 ## Author: Jason Weirather
-## Version: 0.2.0
+## Version: 0.4.0
 ## X-License: Apache-2.0
+## SavedVariablesPerCharacter: ForeverRiposteBankDB
 
 Util.lua
 Report.lua
 Character.lua
 Items.lua
+Bank.lua
 Progression.lua
 UI.lua
 Core.lua

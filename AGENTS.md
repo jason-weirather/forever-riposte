@@ -15,6 +15,7 @@ This repository builds a World of Warcraft: Forever addon that exports readable 
 
 - Run `python3 scripts/run_tests.py` for the relevant local checks and `python3 scripts/package.py` to validate the release archive.
 - Distinguish mock/simulator verification from testing inside WoW. Record a live client's build and actual results before claiming compatibility.
-- Keep `README.md` installation steps and supported scope consistent with the implementation. Bank caching and historical dungeon tracking are future work. Preserve exact item variants and never merge incomplete item details.
+- Keep `README.md` installation steps and supported scope consistent with the implementation. Bank caching is per character and must show its last-observed time and freshness; historical dungeon tracking remains future work. Preserve exact item variants and never merge incomplete item details.
+- Bank reads require a permitted personal-bank interaction outside combat. Store detached public data only; failed or incomplete inventory reads must not replace a known bank snapshot with an empty or smaller one. Never infer live bank contents from a cache.
 - The packager includes only TOC-listed Lua files plus the license and README. Extend its explicit asset support when adding a new runtime file type.
 - See `DEVELOPMENT.md` for the developer workflow and manual client checks. No CI or external service is required for local development.

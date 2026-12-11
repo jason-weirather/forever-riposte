@@ -16,19 +16,37 @@ local function updateControls()
     elseif state.report == "" then
         state.status:SetText("No export yet. Refresh to collect a character snapshot.")
     else
-        state.status:SetText(string.format("Ready | %d bytes | One complete report", #state.report))
+        local mode = state.snapshot and state.snapshot.mode == "compact" and "Compact" or "Full details"
+        state.status:SetText(string.format("Ready | %s | %d bytes | One complete report", mode, #state.report))
     end
-    state.instructions:SetText("Select all, then use your normal copy shortcut. The complete report stays fixed until refresh.")
+    state.instructions:SetText("Copy with your normal shortcut. New reports are selected automatically; Select all restores selection.")
     state.selectAll:SetEnabled(state.report ~= "" and not state.displayError and not state.busy)
     state.refresh:SetEnabled(not state.busy)
+    local mode = type(ns.GetMode) == "function" and ns.GetMode() or "compact"
+    state.mode:SetText(mode == "compact" and "Full details" or "Compact view")
+    state.mode:SetEnabled(not state.busy)
+end
+
+local function selectReport()
+    if not state.window or state.busy or state.displayError or state.report == "" then return end
+    -- Collection can finish after the player closes the window. Keep the
+    -- result, but do not reopen the window or steal keyboard focus.
+    if ns.Util.one(state.window.IsShown, state.window) ~= true then return end
+    state.settingText = true
+    state.edit:SetFocus()
+    state.edit:SetCursorPosition(0)
+    state.edit:HighlightText(0)
+    state.scroll:SetVerticalScroll(0)
+    state.settingText = nil
 end
 
 -- Verify the edit box retains the entire document. Never silently copy a
 -- truncated result or introduce arbitrary page boundaries.
-local function populate()
+local function populate(selectForCopy)
     if not state.window then return end
     state.settingText = true
     state.edit:ClearFocus()
+    state.edit:HighlightText(0, 0)
     local ok = pcall(state.edit.SetText, state.edit, state.report)
     local actual, reason = ns.Util.one(state.edit.GetText, state.edit)
     state.displayError = not ok or reason ~= nil or actual ~= state.report
@@ -40,6 +58,9 @@ local function populate()
     state.scroll:UpdateScrollChildRect()
     state.scroll:SetVerticalScroll(0)
     updateControls()
+    -- Only a newly finished, verified report selects automatically. Restoring
+    -- text after accidental edits uses populate() without this request.
+    if selectForCopy then selectReport() end
 end
 
 local function button(parent, text, width)
@@ -196,17 +217,20 @@ local function createWindow()
 
     local selectAll = button(frame, "Select all", 110)
     local refresh = button(frame, "Refresh", 82)
+    local mode = button(frame, "Full details", 120)
     selectAll:SetPoint("BOTTOMLEFT", 16, 14)
+    mode:SetPoint("LEFT", selectAll, "RIGHT", 12, 0)
     refresh:SetPoint("BOTTOMRIGHT", -16, 14)
-    selectAll:SetScript("OnClick", function()
-        if state.busy or state.displayError or state.report == "" then return end
-        edit:SetFocus()
-        edit:SetCursorPosition(0)
-        edit:HighlightText(0)
-    end)
+    selectAll:SetScript("OnClick", selectReport)
     refresh:SetScript("OnClick", function()
         if not state.busy and type(ns.Refresh) == "function" then
             ns.Refresh()
+        end
+    end)
+    mode:SetScript("OnClick", function()
+        if not state.busy and type(ns.Refresh) == "function" then
+            local current = type(ns.GetMode) == "function" and ns.GetMode() or "compact"
+            ns.Refresh(current == "compact" and "full" or "compact")
         end
     end)
     frame:SetScript("OnHide", function()
@@ -221,6 +245,7 @@ local function createWindow()
     state.instructions = instructions
     state.selectAll = selectAll
     state.refresh = refresh
+    state.mode = mode
 
     if type(UISpecialFrames) == "table" then
         local registered = false
@@ -244,6 +269,10 @@ end
 
 function UI.SetBusy(text)
     if text and text ~= "" then
+        if not state.busy and state.edit then
+            state.edit:ClearFocus()
+            state.edit:HighlightText(0, 0)
+        end
         state.busy = ns.Util and ns.Util.clean and ns.Util.clean(text) or tostring(text)
     else
         state.busy = nil
@@ -256,7 +285,7 @@ function UI.SetReport(markdown, snapshot)
     state.report = markdown
     state.snapshot = snapshot
     state.busy = nil
-    populate()
+    populate(true)
 end
 
 function UI.GetReport()
